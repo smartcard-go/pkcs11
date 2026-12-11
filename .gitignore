@@ -1,0 +1,7 @@
+/build/
+*.so
+*.dylib
+*.dll
+*.h
+!cabi/pkcs11_bridge.h
+!cabi/include/*.h
