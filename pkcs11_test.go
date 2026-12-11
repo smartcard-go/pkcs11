@@ -493,4 +493,283 @@ func TestGenerateKeyPairAndObjectLifecycle(t *testing.T) {
 	if bytes.Equal(rnd, make([]byte, 32)) {
 		t.Fatalf("GenerateRandom returned all zeros")
 	}
+
+	// On-token generated key must report CKA_LOCAL=true, CKA_ALWAYS_SENSITIVE=true, CKA_NEVER_EXTRACTABLE=true.
+	locRes, err := m.GetAttributeValue(hSess, hPriv, []pkcs11.AttributeType{
+		pkcs11.AttrLocal,
+		pkcs11.AttrAlwaysSensitive,
+		pkcs11.AttrNeverExtractable,
+	})
+	if err != nil {
+		t.Fatalf("GetAttributeValue(generated flags): %v", err)
+	}
+	if len(locRes[0].Value) != 1 || locRes[0].Value[0] != 1 ||
+		len(locRes[1].Value) != 1 || locRes[1].Value[0] != 1 ||
+		len(locRes[2].Value) != 1 || locRes[2].Value[0] != 1 {
+		t.Fatalf("unexpected generated flags: %+v", locRes)
+	}
 }
+
+func TestClassDefaultAttributesNoInvalidType(t *testing.T) {
+	m, hSess := newTestModule(t)
+	if err := m.Login(hSess, pkcs11.UserNormal, []byte(memtoken.DefaultUserPIN)); err != nil {
+		t.Fatal(err)
+	}
+
+	certH := findOne(t, m, hSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassCertificate)), pkcs11.AttrString(pkcs11.AttrLabel, "RSA-2048"))
+	certAttrs, err := m.GetAttributeValue(hSess, certH, []pkcs11.AttributeType{
+		pkcs11.AttrTrusted, pkcs11.AttrCertificateCategory, pkcs11.AttrJavaMIDPSecurityDomain,
+		pkcs11.AttrURL, pkcs11.AttrCheckValue, pkcs11.AttrPublicKeyInfo,
+		pkcs11.AttrNameHashAlgorithm, pkcs11.AttrModifiable, pkcs11.AttrCopyable, pkcs11.AttrDestroyable,
+	})
+	if err != nil {
+		t.Fatalf("certificate default attributes returned error: %v (%+v)", err, certAttrs)
+	}
+	if len(certAttrs[4].Value) != 3 || len(certAttrs[5].Value) == 0 {
+		t.Fatalf("expected 3-byte checkValue (%x) and non-empty SPKI (%d bytes)", certAttrs[4].Value, len(certAttrs[5].Value))
+	}
+
+	// Verify all attributes queried by pkcs11-tool -O succeed on every seeded public key.
+	pubQuery := []pkcs11.AttributeType{
+		pkcs11.AttrLabel, pkcs11.AttrID, pkcs11.AttrKeyType,
+		pkcs11.AttrEncrypt, pkcs11.AttrVerify, pkcs11.AttrVerifyRecover,
+		pkcs11.AttrWrap, pkcs11.AttrDerive, pkcs11.AttrLocal, pkcs11.AttrKeyGenMechanism,
+		pkcs11.AttrTrusted, pkcs11.AttrEncapsulate, pkcs11.AttrModifiable,
+		pkcs11.AttrCopyable, pkcs11.AttrDestroyable, pkcs11.AttrPublicKeyInfo,
+	}
+	for _, label := range []string{"RSA-2048", "EC-P256", "Ed25519", "X25519", "ML-KEM-768"} {
+		hPub := findOne(t, m, hSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassPublicKey)), pkcs11.AttrString(pkcs11.AttrLabel, label))
+		got, err := m.GetAttributeValue(hSess, hPub, pubQuery)
+		if err != nil {
+			t.Fatalf("%s public key GetAttributeValue error: %v (%+v)", label, err, got)
+		}
+	}
+
+	// Verify private key defaults (pkcs11-tool --login -O).
+	privQuery := []pkcs11.AttributeType{
+		pkcs11.AttrLabel, pkcs11.AttrID, pkcs11.AttrKeyType,
+		pkcs11.AttrDecrypt, pkcs11.AttrSign, pkcs11.AttrSignRecover,
+		pkcs11.AttrUnwrap, pkcs11.AttrDerive, pkcs11.AttrLocal,
+		pkcs11.AttrSensitive, pkcs11.AttrExtractable,
+		pkcs11.AttrAlwaysSensitive, pkcs11.AttrNeverExtractable,
+		pkcs11.AttrWrapWithTrusted, pkcs11.AttrAlwaysAuthenticate, pkcs11.AttrDecapsulate,
+	}
+	for _, label := range []string{"RSA-2048", "EC-P256", "Ed25519", "X25519", "ML-KEM-768"} {
+		hPriv := findOne(t, m, hSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassPrivateKey)), pkcs11.AttrString(pkcs11.AttrLabel, label))
+		got, err := m.GetAttributeValue(hSess, hPriv, privQuery)
+		if err != nil {
+			t.Fatalf("%s private key GetAttributeValue error: %v (%+v)", label, err, got)
+		}
+	}
+
+	// Cross-class attribute (CKA_MODULUS on certificate) still cleanly reports ErrAttributeTypeInvalid.
+	hCert := findOne(t, m, hSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassCertificate)), pkcs11.AttrString(pkcs11.AttrLabel, "RSA-2048"))
+	if _, err := m.GetAttributeValue(hSess, hCert, []pkcs11.AttributeType{pkcs11.AttrModulus}); !errors.Is(err, pkcs11.ErrAttributeTypeInvalid) {
+		t.Fatalf("CKA_MODULUS on cert = %v, want ErrAttributeTypeInvalid", err)
+	}
+}
+
+type minimalProvider struct {
+	pkcs11.BaseProvider
+	slot       *minimalSlot
+	eventCalls int
+}
+
+func (p *minimalProvider) Slots(bool) ([]pkcs11.Slot, error) { return []pkcs11.Slot{p.slot}, nil }
+func (p *minimalProvider) WaitForSlotEvent(dontBlock bool) (uint64, error) {
+	p.eventCalls++
+	if dontBlock {
+		return 9, nil
+	}
+	return 0, pkcs11.ErrFunctionNotSupported
+}
+
+type minimalSlot struct {
+	pkcs11.BaseSlot
+	tok *minimalToken
+}
+
+func (s *minimalSlot) Token() (pkcs11.Token, error) { return s.tok, nil }
+
+type minimalToken struct {
+	pkcs11.BaseToken
+	objs []pkcs11.Object
+}
+
+func (t *minimalToken) OpenSession(rw bool) (pkcs11.Session, error) {
+	return &minimalSession{tok: t, rw: rw}, nil
+}
+
+type minimalSession struct {
+	pkcs11.BaseSession
+	tok *minimalToken
+	rw  bool
+}
+
+func (s *minimalSession) Objects() ([]pkcs11.Object, error) { return s.tok.objs, nil }
+func (s *minimalSession) GetAttribute(_ pkcs11.Object, typ pkcs11.AttributeType) ([]byte, bool, error) {
+	if typ == pkcs11.AttrURL {
+		return []byte("https://smartcard-go.dev/custom"), true, nil
+	}
+	return nil, false, nil
+}
+func (s *minimalSession) GetObjectSize(obj pkcs11.Object) (uint64, error) { return 4242, nil }
+func (s *minimalSession) SetAttributeValue(_ pkcs11.Object, template []pkcs11.Attribute) error {
+	if len(template) > 0 && template[0].Type == pkcs11.AttrLabel {
+		s.tok.objs[0].SetAttr(template[0])
+	}
+	return nil
+}
+
+type bareProvider struct {
+	pkcs11.BaseProvider
+	slot *bareSlot
+}
+
+func (p *bareProvider) Slots(bool) ([]pkcs11.Slot, error) { return []pkcs11.Slot{p.slot}, nil }
+
+type bareSlot struct {
+	pkcs11.BaseSlot
+	tok *bareToken
+}
+
+func (s *bareSlot) Token() (pkcs11.Token, error) { return s.tok, nil }
+
+type bareToken struct{ pkcs11.BaseToken }
+
+func (t *bareToken) OpenSession(bool) (pkcs11.Session, error) { return pkcs11.BaseSession{}, nil }
+
+func TestSDKDefaultsAndOverrides(t *testing.T) {
+	// 1. Test memtoken live session counts + default read-only token attribute rejection + WaitForSlotEvent default.
+	m, hSess := newTestModule(t)
+	tokInfo, err := m.GetTokenInfo(0)
+	if err != nil || tokInfo.SessionCount != 1 || tokInfo.RWSessionCount != 1 {
+		t.Fatalf("GetTokenInfo live session counts = %+v, err=%v", tokInfo, err)
+	}
+	if _, err := m.WaitForSlotEvent(pkcs11.WaitDontBlock); !errors.Is(err, pkcs11.ErrNoEvent) {
+		t.Fatalf("WaitForSlotEvent(dontBlock) = %v, want ErrNoEvent", err)
+	}
+	if _, err := m.WaitForSlotEvent(0); !errors.Is(err, pkcs11.ErrFunctionNotSupported) {
+		t.Fatalf("WaitForSlotEvent(block) = %v, want ErrFunctionNotSupported", err)
+	}
+	hTokObj, err := m.CreateObject(hSess, []pkcs11.Attribute{
+		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)),
+		pkcs11.AttrString(pkcs11.AttrLabel, "tok-obj"),
+	})
+	if err != nil {
+		t.Fatalf("CreateObject(memtoken): %v", err)
+	}
+	if err := m.SetAttributeValue(hSess, hTokObj, []pkcs11.Attribute{pkcs11.AttrString(pkcs11.AttrLabel, "nope")}); !errors.Is(err, pkcs11.ErrAttributeReadOnly) {
+		t.Fatalf("SetAttributeValue on token object without AttributeSetter = %v, want ErrAttributeReadOnly", err)
+	}
+
+	// 2. Test pure Base* provider with zero overrides: default CreateObject -> GetObjectSize -> SetAttributeValue -> CopyObject.
+	mBare := pkcs11.NewModule(&bareProvider{
+		slot: &bareSlot{
+			BaseSlot: pkcs11.BaseSlot{SlotID: 0, Flags: pkcs11.SlotTokenPresent},
+			tok:      &bareToken{},
+		},
+	})
+	if err := mBare.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mBare.Finalize() }()
+	hBareSess, err := mBare.OpenSession(0, pkcs11.SessionSerialSession|pkcs11.SessionRWSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hObj, err := mBare.CreateObject(hBareSess, []pkcs11.Attribute{
+		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)),
+		pkcs11.AttrString(pkcs11.AttrLabel, "initial"),
+		pkcs11.AttrBytes(pkcs11.AttrValue, []byte("payload")),
+	})
+	if err != nil {
+		t.Fatalf("CreateObject: %v", err)
+	}
+	sz, err := mBare.GetObjectSize(hBareSess, hObj)
+	if err != nil || sz == 0 {
+		t.Fatalf("GetObjectSize = (%d, %v)", sz, err)
+	}
+	if err := mBare.SetAttributeValue(hBareSess, hObj, []pkcs11.Attribute{pkcs11.AttrString(pkcs11.AttrLabel, "updated")}); err != nil {
+		t.Fatalf("SetAttributeValue: %v", err)
+	}
+	lblRes, err := mBare.GetAttributeValue(hBareSess, hObj, []pkcs11.AttributeType{pkcs11.AttrLabel})
+	if err != nil || string(lblRes[0].Value) != "updated" {
+		t.Fatalf("updated AttrLabel = %+v, err=%v", lblRes, err)
+	}
+	hCopy, err := mBare.CopyObject(hBareSess, hObj, []pkcs11.Attribute{pkcs11.AttrString(pkcs11.AttrLabel, "copied")})
+	if err != nil {
+		t.Fatalf("CopyObject: %v", err)
+	}
+	copyRes, err := mBare.GetAttributeValue(hBareSess, hCopy, []pkcs11.AttributeType{pkcs11.AttrLabel})
+	if err != nil || string(copyRes[0].Value) != "copied" {
+		t.Fatalf("copied AttrLabel = %+v, err=%v", copyRes, err)
+	}
+
+	// 3. Test Base* embeddable structs, SDK-level CKA_PRIVATE gating, and overrides.
+	privObj := pkcs11.NewRawObject(
+		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassCertificate)),
+		pkcs11.AttrBool(pkcs11.AttrPrivate, true),
+		pkcs11.AttrString(pkcs11.AttrLabel, "hidden-until-login"),
+	)
+	pubObj := pkcs11.NewRawObject(
+		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)),
+		pkcs11.AttrString(pkcs11.AttrLabel, "visible-always"),
+	)
+	tok := &minimalToken{
+		BaseToken: pkcs11.BaseToken{Label: "Minimal", Flags: pkcs11.TokenLoginRequired | pkcs11.TokenInitialized},
+		objs:      []pkcs11.Object{pubObj, privObj},
+	}
+	prov := &minimalProvider{
+		slot: &minimalSlot{BaseSlot: pkcs11.BaseSlot{SlotID: 0, Flags: pkcs11.SlotTokenPresent}, tok: tok},
+	}
+	m2 := pkcs11.NewModule(prov)
+	if err := m2.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m2.Finalize() }()
+
+	if id, err := m2.WaitForSlotEvent(pkcs11.WaitDontBlock); err != nil || id != 9 || prov.eventCalls != 1 {
+		t.Fatalf("WaitForSlotEvent override = (%d, %v, calls=%d)", id, err, prov.eventCalls)
+	}
+	s2, err := m2.OpenSession(0, pkcs11.SessionSerialSession|pkcs11.SessionRWSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Before login, Module automatically hides CKA_PRIVATE=true object.
+	if err := m2.FindObjectsInit(s2, nil); err != nil {
+		t.Fatal(err)
+	}
+	pre, _ := m2.FindObjects(s2, 10)
+	_ = m2.FindObjectsFinal(s2)
+	if len(pre) != 1 {
+		t.Fatalf("before Login expected 1 public object, got %d", len(pre))
+	}
+
+	// Override GetAttributeValue (AttrURL) and GetObjectSize.
+	if sz2, err := m2.GetObjectSize(s2, pre[0]); err != nil || sz2 != 4242 {
+		t.Fatalf("GetObjectSize override = (%d, %v), want 4242", sz2, err)
+	}
+	if err := m2.SetAttributeValue(s2, pre[0], []pkcs11.Attribute{pkcs11.AttrString(pkcs11.AttrLabel, "set-via-hook")}); err != nil {
+		t.Fatalf("SetAttributeValue override: %v", err)
+	}
+
+	// Default Login succeeds even without Authenticator when TokenLoginRequired is set, revealing private object.
+	if err := m2.Login(s2, pkcs11.UserNormal, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.FindObjectsInit(s2, nil); err != nil {
+		t.Fatal(err)
+	}
+	post, _ := m2.FindObjects(s2, 10)
+	_ = m2.FindObjectsFinal(s2)
+	if len(post) != 2 {
+		t.Fatalf("after Login expected 2 objects, got %d", len(post))
+	}
+	urlRes, err := m2.GetAttributeValue(s2, post[1], []pkcs11.AttributeType{pkcs11.AttrURL})
+	if err != nil || string(urlRes[0].Value) != "https://smartcard-go.dev/custom" {
+		t.Fatalf("AttributeResolver AttrURL = %+v, err=%v", urlRes, err)
+	}
+}
+

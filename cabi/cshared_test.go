@@ -320,7 +320,29 @@ int main(int argc, char **argv) {
     CHECK(f->C_VerifyInit(sess, &ecMech, genPub));
     CHECK(f->C_Verify(sess, (CK_BYTE_PTR)msg, msgLen, ecSig, ecSigLen));
 
-    /* ---- 8. C_GenerateRandom + Cleanup ---- */
+    /* ---- 8. Verify pkcs11-tool -O attribute suite, C_GetObjectSize, C_WaitForSlotEvent ---- */
+    CK_BBOOL bVerRec = 0, bWrap = 0, bDerive = 0, bLocal = 0, bEncrypt = 0, bVerify = 0, bEncap = 0;
+    CK_ATTRIBUTE pkcs11ToolAttrs[7] = {
+        { CKA_VERIFY_RECOVER, &bVerRec, sizeof(bVerRec) },
+        { CKA_WRAP, &bWrap, sizeof(bWrap) },
+        { CKA_DERIVE, &bDerive, sizeof(bDerive) },
+        { CKA_LOCAL, &bLocal, sizeof(bLocal) },
+        { CKA_ENCRYPT, &bEncrypt, sizeof(bEncrypt) },
+        { CKA_VERIFY, &bVerify, sizeof(bVerify) },
+        { CKA_ENCAPSULATE, &bEncap, sizeof(bEncap) }
+    };
+    CHECK(f->C_GetAttributeValue(sess, rsaPub, pkcs11ToolAttrs, 7));
+    CHECK(f->C_GetAttributeValue(sess, kemPub, pkcs11ToolAttrs, 7));
+    CHECK_EQ(bEncap, CK_TRUE);
+
+    CK_ULONG objSize = 0;
+    CHECK(f->C_GetObjectSize(sess, rsaPub, &objSize));
+    if (objSize == 0) { fprintf(stderr, "C_GetObjectSize returned 0\n"); return 1; }
+
+    CK_SLOT_ID evSlot = 0;
+    CHECK_EQ(f->C_WaitForSlotEvent(CKF_DONT_BLOCK, &evSlot, NULL_PTR), CKR_NO_EVENT);
+
+    /* ---- 9. C_GenerateRandom + Cleanup ---- */
     CK_BYTE rnd[32];
     memset(rnd, 0, sizeof(rnd));
     CHECK(f->C_GenerateRandom(sess, rnd, sizeof(rnd)));

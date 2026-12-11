@@ -22,6 +22,7 @@ package cabi
 import "C"
 
 import (
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -331,9 +332,9 @@ func go_C_GetTokenInfo(slotID C.CK_SLOT_ID, pInfo C.CK_TOKEN_INFO_PTR) C.CK_RV {
 	copyPaddedChar(pInfo.serialNumber[:], info.SerialNumber)
 	pInfo.flags = C.CK_FLAGS(info.Flags)
 	pInfo.ulMaxSessionCount = C.CK_EFFECTIVELY_INFINITE
-	pInfo.ulSessionCount = C.CK_UNAVAILABLE_INFORMATION
+	pInfo.ulSessionCount = C.CK_ULONG(info.SessionCount)
 	pInfo.ulMaxRwSessionCount = C.CK_EFFECTIVELY_INFINITE
-	pInfo.ulRwSessionCount = C.CK_UNAVAILABLE_INFORMATION
+	pInfo.ulRwSessionCount = C.CK_ULONG(info.RWSessionCount)
 	pInfo.ulMaxPinLen = C.CK_ULONG(info.MaxPINLen)
 	pInfo.ulMinPinLen = C.CK_ULONG(info.MinPINLen)
 	pInfo.ulTotalPublicMemory = C.CK_UNAVAILABLE_INFORMATION
@@ -1055,3 +1056,109 @@ func go_C_DecapsulateKey(
 	*phKey = C.CK_OBJECT_HANDLE(hKey)
 	return C.CKR_OK
 }
+
+//export go_C_InitToken
+func go_C_InitToken(
+	slotID C.CK_SLOT_ID,
+	pPin C.CK_UTF8CHAR_PTR, ulPinLen C.CK_ULONG,
+	pLabel C.CK_UTF8CHAR_PTR,
+) C.CK_RV {
+	if pLabel == nil {
+		return C.CKR_ARGUMENTS_BAD
+	}
+	m, code := getModule()
+	if code != C.CKR_OK {
+		return code
+	}
+	pin := copyCBytes(unsafe.Pointer(pPin), ulPinLen)
+	defer clear(pin)
+	rawLabel := copyCBytes(unsafe.Pointer(pLabel), 32)
+	label := strings.TrimRight(string(rawLabel), " \x00")
+	return rv(m.InitToken(uint64(slotID), pin, label))
+}
+
+//export go_C_CopyObject
+func go_C_CopyObject(
+	hSession C.CK_SESSION_HANDLE,
+	hObject C.CK_OBJECT_HANDLE,
+	pTemplate C.CK_ATTRIBUTE_PTR, ulCount C.CK_ULONG,
+	phNewObject C.CK_OBJECT_HANDLE_PTR,
+) C.CK_RV {
+	if phNewObject == nil {
+		return C.CKR_ARGUMENTS_BAD
+	}
+	m, code := getModule()
+	if code != C.CKR_OK {
+		return code
+	}
+	tmpl, code := parseAttributes(pTemplate, ulCount)
+	if code != C.CKR_OK {
+		return code
+	}
+	hNew, err := m.CopyObject(uint64(hSession), uint64(hObject), tmpl)
+	if err != nil {
+		return rv(err)
+	}
+	*phNewObject = C.CK_OBJECT_HANDLE(hNew)
+	return C.CKR_OK
+}
+
+//export go_C_GetObjectSize
+func go_C_GetObjectSize(
+	hSession C.CK_SESSION_HANDLE,
+	hObject C.CK_OBJECT_HANDLE,
+	pulSize C.CK_ULONG_PTR,
+) C.CK_RV {
+	if pulSize == nil {
+		return C.CKR_ARGUMENTS_BAD
+	}
+	m, code := getModule()
+	if code != C.CKR_OK {
+		return code
+	}
+	sz, err := m.GetObjectSize(uint64(hSession), uint64(hObject))
+	if err != nil {
+		return rv(err)
+	}
+	*pulSize = C.CK_ULONG(sz)
+	return C.CKR_OK
+}
+
+//export go_C_SetAttributeValue
+func go_C_SetAttributeValue(
+	hSession C.CK_SESSION_HANDLE,
+	hObject C.CK_OBJECT_HANDLE,
+	pTemplate C.CK_ATTRIBUTE_PTR, ulCount C.CK_ULONG,
+) C.CK_RV {
+	m, code := getModule()
+	if code != C.CKR_OK {
+		return code
+	}
+	tmpl, code := parseAttributes(pTemplate, ulCount)
+	if code != C.CKR_OK {
+		return code
+	}
+	return rv(m.SetAttributeValue(uint64(hSession), uint64(hObject), tmpl))
+}
+
+//export go_C_WaitForSlotEvent
+func go_C_WaitForSlotEvent(
+	flags C.CK_FLAGS,
+	pSlot C.CK_SLOT_ID_PTR,
+	pReserved C.CK_VOID_PTR,
+) C.CK_RV {
+	if pReserved != nil || pSlot == nil {
+		return C.CKR_ARGUMENTS_BAD
+	}
+	m, code := getModule()
+	if code != C.CKR_OK {
+		return code
+	}
+	slotID, err := m.WaitForSlotEvent(uint64(flags))
+	if err != nil {
+		return rv(err)
+	}
+	*pSlot = C.CK_SLOT_ID(slotID)
+	return C.CKR_OK
+}
+

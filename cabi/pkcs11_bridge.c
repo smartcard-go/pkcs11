@@ -405,8 +405,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_DecapsulateKey)(
 CK_DECLARE_FUNCTION(CK_RV, C_InitToken)(
     CK_SLOT_ID slotID, CK_UTF8CHAR_PTR pPin, CK_ULONG ulPinLen, CK_UTF8CHAR_PTR pLabel
 ) {
-    (void)slotID; (void)pPin; (void)ulPinLen; (void)pLabel;
-    return CKR_FUNCTION_NOT_SUPPORTED;
+    return go_C_InitToken(slotID, pPin, ulPinLen, pLabel);
 }
 
 CK_DECLARE_FUNCTION(CK_RV, C_GetOperationState)(
@@ -429,23 +428,20 @@ CK_DECLARE_FUNCTION(CK_RV, C_CopyObject)(
     CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject,
     CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount, CK_OBJECT_HANDLE_PTR phNewObject
 ) {
-    (void)hSession; (void)hObject; (void)pTemplate; (void)ulCount; (void)phNewObject;
-    return CKR_FUNCTION_NOT_SUPPORTED;
+    return go_C_CopyObject(hSession, hObject, pTemplate, ulCount, phNewObject);
 }
 
 CK_DECLARE_FUNCTION(CK_RV, C_GetObjectSize)(
     CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject, CK_ULONG_PTR pulSize
 ) {
-    (void)hSession; (void)hObject; (void)pulSize;
-    return CKR_FUNCTION_NOT_SUPPORTED;
+    return go_C_GetObjectSize(hSession, hObject, pulSize);
 }
 
 CK_DECLARE_FUNCTION(CK_RV, C_SetAttributeValue)(
     CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject,
     CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount
 ) {
-    (void)hSession; (void)hObject; (void)pTemplate; (void)ulCount;
-    return CKR_FUNCTION_NOT_SUPPORTED;
+    return go_C_SetAttributeValue(hSession, hObject, pTemplate, ulCount);
 }
 
 CK_DECLARE_FUNCTION(CK_RV, C_EncryptUpdate)(
@@ -596,8 +592,7 @@ CK_DECLARE_FUNCTION(CK_RV, C_CancelFunction)(CK_SESSION_HANDLE hSession) {
 CK_DECLARE_FUNCTION(CK_RV, C_WaitForSlotEvent)(
     CK_FLAGS flags, CK_SLOT_ID_PTR pSlot, CK_VOID_PTR pReserved
 ) {
-    (void)flags; (void)pSlot; (void)pReserved;
-    return CKR_FUNCTION_NOT_SUPPORTED;
+    return go_C_WaitForSlotEvent(flags, pSlot, pReserved);
 }
 
 CK_DECLARE_FUNCTION(CK_RV, C_LoginUser)(

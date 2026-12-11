@@ -21,6 +21,7 @@ type sessionState struct {
 	handle         uint64
 	slotID         uint64
 	rw             bool
+	loginRequired  bool
 	loggedIn       bool
 	userType       UserType
 	backend        Session
@@ -159,7 +160,23 @@ func (m *Module) GetTokenInfo(slotID uint64) (TokenInfo, error) {
 	if err != nil {
 		return TokenInfo{}, RVOf(err)
 	}
-	return tok.Info(), nil
+	info := tok.Info()
+	var total, rwTotal uint64
+	for _, st := range m.sessions {
+		if st.slotID == slotID {
+			total++
+			if st.rw {
+				rwTotal++
+			}
+		}
+	}
+	if info.SessionCount == 0 {
+		info.SessionCount = total
+	}
+	if info.RWSessionCount == 0 {
+		info.RWSessionCount = rwTotal
+	}
+	return info, nil
 }
 
 func (m *Module) mechanismsLocked(slotID uint64) ([]MechanismInfo, error) {
@@ -239,12 +256,13 @@ func (m *Module) OpenSession(slotID uint64, flags SessionFlags) (uint64, error) 
 	}
 	h := m.allocHandleLocked()
 	m.sessions[h] = &sessionState{
-		handle:      h,
-		slotID:      slotID,
-		rw:          rw,
-		backend:     sess,
-		handles:     make(map[uint64]*Object),
-		keyToHandle: make(map[string]uint64),
+		handle:        h,
+		slotID:        slotID,
+		rw:            rw,
+		loginRequired: tok.Info().Flags&TokenLoginRequired != 0,
+		backend:       sess,
+		handles:       make(map[uint64]*Object),
+		keyToHandle:   make(map[string]uint64),
 	}
 	return h, nil
 }
@@ -414,6 +432,11 @@ func (m *Module) registerObjectLocked(st *sessionState, obj *Object) uint64 {
 	return h
 }
 
+func objectIsPrivate(obj *Object) bool {
+	v, ok := obj.EffectiveAttr(AttrPrivate)
+	return ok && len(v) == 1 && v[0] != 0
+}
+
 func (m *Module) refreshObjectsLocked(st *sessionState) ([]uint64, error) {
 	objs, err := st.backend.Objects()
 	if err != nil {
@@ -422,9 +445,15 @@ func (m *Module) refreshObjectsLocked(st *sessionState) ([]uint64, error) {
 	handles := make([]uint64, 0, len(objs)+len(st.sessionObjs))
 	for i := range objs {
 		obj := objs[i]
+		if st.loginRequired && !st.loggedIn && objectIsPrivate(&obj) {
+			continue
+		}
 		handles = append(handles, m.registerObjectLocked(st, &obj))
 	}
 	for _, so := range st.sessionObjs {
+		if st.loginRequired && !st.loggedIn && objectIsPrivate(so) {
+			continue
+		}
 		handles = append(handles, m.registerObjectLocked(st, so))
 	}
 	return handles, nil
@@ -502,6 +531,10 @@ type AttrResult struct {
 // GetAttributeValue implements C_GetAttributeValue, returning per-attribute
 // values and any aggregate status (ErrAttributeSensitive or ErrAttributeTypeInvalid)
 // while still populating all valid attributes per the PKCS#11 specification.
+//
+// Lookup checks (1) SensitiveAttributes, (2) explicit Object attributes,
+// (3) optional Session AttributeResolver override, and (4) OASIS PKCS#11 v3.2
+// class defaults from [Object.DefaultAttr].
 func (m *Module) GetAttributeValue(hSession, hObject uint64, types []AttributeType) ([]AttrResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -513,6 +546,7 @@ func (m *Module) GetAttributeValue(hSession, hObject uint64, types []AttributeTy
 	if !ok {
 		return nil, ErrObjectHandleInvalid
 	}
+	resolver, hasResolver := st.backend.(AttributeResolver)
 	res := make([]AttrResult, len(types))
 	var retErr error
 	for i, t := range types {
@@ -524,15 +558,32 @@ func (m *Module) GetAttributeValue(hSession, hObject uint64, types []AttributeTy
 			}
 			continue
 		}
-		val, found := obj.Attr(t)
-		if !found {
-			res[i].Unavailable = true
-			if retErr == nil {
-				retErr = ErrAttributeTypeInvalid
-			}
+		if val, found := obj.Attr(t); found {
+			res[i].Value = val
 			continue
 		}
-		res[i].Value = val
+		if hasResolver {
+			val, found, rerr := resolver.GetAttribute(*obj, t)
+			if rerr != nil {
+				res[i].Unavailable = true
+				if retErr == nil {
+					retErr = RVOf(rerr)
+				}
+				continue
+			}
+			if found {
+				res[i].Value = val
+				continue
+			}
+		}
+		if val, found := obj.DefaultAttr(t); found {
+			res[i].Value = val
+			continue
+		}
+		res[i].Unavailable = true
+		if retErr == nil {
+			retErr = ErrAttributeTypeInvalid
+		}
 	}
 	return res, retErr
 }
@@ -559,6 +610,11 @@ func (m *Module) CreateObject(hSession uint64, template []Attribute) (uint64, er
 		}
 	}
 	obj := NewRawObject(template...)
+	for _, defTrue := range []AttributeType{AttrModifiable, AttrCopyable, AttrDestroyable} {
+		if _, set := obj.Attr(defTrue); !set {
+			obj.SetAttr(AttrBool(defTrue, true))
+		}
+	}
 	st.sessionObjs = append(st.sessionObjs, &obj)
 	return m.registerObjectLocked(st, &obj), nil
 }
@@ -595,6 +651,187 @@ func (m *Module) DestroyObject(hSession, hObject uint64) error {
 		delete(st.keyToHandle, obj.UniqueKey)
 	}
 	return nil
+}
+
+// SetAttributeValue implements C_SetAttributeValue, updating mutable session
+// objects in-memory and delegating token objects to [AttributeSetter] if implemented.
+func (m *Module) SetAttributeValue(hSession, hObject uint64, template []Attribute) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, err := m.sessionLocked(hSession)
+	if err != nil {
+		return err
+	}
+	obj, ok := st.handles[hObject]
+	if !ok {
+		return ErrObjectHandleInvalid
+	}
+	for _, a := range template {
+		switch a.Type {
+		case AttrClass, AttrKeyType, AttrToken:
+			return ErrAttributeReadOnly
+		}
+	}
+	if slices.Contains(st.sessionObjs, obj) {
+		v, ok := obj.EffectiveAttr(AttrModifiable)
+		if !ok || len(v) != 1 || v[0] == 0 {
+			return ErrAttributeReadOnly
+		}
+		for _, a := range template {
+			obj.SetAttr(AttrBytes(a.Type, a.Value))
+		}
+		return nil
+	}
+	if !st.rw {
+		return ErrSessionReadOnly
+	}
+	as, ok := st.backend.(AttributeSetter)
+	if !ok {
+		return ErrAttributeReadOnly
+	}
+	if err := as.SetAttributeValue(*obj, template); err != nil {
+		return RVOf(err)
+	}
+	for _, a := range template {
+		obj.SetAttr(AttrBytes(a.Type, a.Value))
+	}
+	return nil
+}
+
+// GetObjectSize implements C_GetObjectSize, delegating to [ObjectSizer] or
+// summing stored attribute byte lengths by default.
+func (m *Module) GetObjectSize(hSession, hObject uint64) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, err := m.sessionLocked(hSession)
+	if err != nil {
+		return 0, err
+	}
+	obj, ok := st.handles[hObject]
+	if !ok {
+		return 0, ErrObjectHandleInvalid
+	}
+	if osizer, ok := st.backend.(ObjectSizer); ok {
+		sz, err := osizer.GetObjectSize(*obj)
+		if err != nil {
+			return 0, RVOf(err)
+		}
+		return sz, nil
+	}
+	var total uint64
+	for _, a := range obj.Attributes {
+		total += uint64(len(a.Value))
+	}
+	return total, nil
+}
+
+// CopyObject implements C_CopyObject, delegating to [ObjectCopier] or copying
+// copyable objects into session storage by default.
+func (m *Module) CopyObject(hSession, hObject uint64, template []Attribute) (uint64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, err := m.sessionLocked(hSession)
+	if err != nil {
+		return 0, err
+	}
+	obj, ok := st.handles[hObject]
+	if !ok {
+		return 0, ErrObjectHandleInvalid
+	}
+	if oc, ok := st.backend.(ObjectCopier); ok {
+		cp, err := oc.CopyObject(*obj, template)
+		if err != nil {
+			return 0, RVOf(err)
+		}
+		return m.registerObjectLocked(st, &cp), nil
+	}
+	if v, ok := obj.EffectiveAttr(AttrCopyable); !ok || len(v) != 1 || v[0] == 0 {
+		return 0, ErrActionProhibited
+	}
+	for _, a := range template {
+		if a.Type == AttrToken && len(a.Value) == 1 && a.Value[0] != 0 {
+			return 0, ErrFunctionNotSupported
+		}
+	}
+	copied := Object{
+		Attributes:    make([]Attribute, len(obj.Attributes)),
+		PublicKey:     obj.PublicKey,
+		Signer:        obj.Signer,
+		Decrypter:     obj.Decrypter,
+		ECDH:          obj.ECDH,
+		Decapsulator:  obj.Decapsulator,
+		MLKEMEncapKey: slices.Clone(obj.MLKEMEncapKey),
+		MLKEMParamSet: obj.MLKEMParamSet,
+		MLDSAPubKey:   slices.Clone(obj.MLDSAPubKey),
+		MLDSAParamSet: obj.MLDSAParamSet,
+	}
+	for i, a := range obj.Attributes {
+		copied.Attributes[i] = AttrBytes(a.Type, a.Value)
+	}
+	if len(obj.SensitiveAttributes) > 0 {
+		copied.SensitiveAttributes = make(map[AttributeType]bool, len(obj.SensitiveAttributes))
+		for k, v := range obj.SensitiveAttributes {
+			copied.SensitiveAttributes[k] = v
+		}
+	}
+	for _, a := range template {
+		copied.SetAttr(AttrBytes(a.Type, a.Value))
+	}
+	copied.SetAttr(AttrBool(AttrToken, false))
+	st.sessionObjs = append(st.sessionObjs, &copied)
+	return m.registerObjectLocked(st, &copied), nil
+}
+
+// InitToken implements C_InitToken, delegating to [TokenInitializer] if implemented.
+func (m *Module) InitToken(slotID uint64, soPIN []byte, label string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.initialized {
+		return ErrCryptokiNotInitialized
+	}
+	s, err := m.findSlotLocked(slotID)
+	if err != nil {
+		return err
+	}
+	for _, st := range m.sessions {
+		if st.slotID == slotID {
+			return ErrSessionExists
+		}
+	}
+	ti, ok := s.(TokenInitializer)
+	if !ok {
+		return ErrFunctionNotSupported
+	}
+	if err := ti.InitToken(soPIN, label); err != nil {
+		return RVOf(err)
+	}
+	return nil
+}
+
+// WaitForSlotEvent implements C_WaitForSlotEvent, delegating to [SlotEventWaiter]
+// if implemented, or returning [ErrNoEvent] on non-blocking polls and
+// [ErrFunctionNotSupported] on blocking calls.
+func (m *Module) WaitForSlotEvent(flags uint64) (uint64, error) {
+	m.mu.Lock()
+	if !m.initialized {
+		m.mu.Unlock()
+		return 0, ErrCryptokiNotInitialized
+	}
+	prov := m.provider
+	m.mu.Unlock()
+
+	dontBlock := flags&WaitDontBlock != 0
+	if w, ok := prov.(SlotEventWaiter); ok {
+		id, err := w.WaitForSlotEvent(dontBlock)
+		if err != nil {
+			return 0, RVOf(err)
+		}
+		return id, nil
+	}
+	if dontBlock {
+		return 0, ErrNoEvent
+	}
+	return 0, ErrFunctionNotSupported
 }
 
 // deliverOutput implements PKCS#11 §5.2 two-pass output buffer sizing.

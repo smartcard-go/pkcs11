@@ -8,6 +8,9 @@ import (
 // Provider is the top-level backend interface implemented by a PKCS#11 module.
 // Register a Provider with [Register] so [github.com/smartcard-go/pkcs11/cabi]
 // serves it as a loadable PKCS#11 v3.2 C shared library.
+//
+// Providers can embed [BaseProvider] for default metadata and Finalize behavior,
+// and optionally implement [Finalizer] or [SlotEventWaiter].
 type Provider interface {
 	// Info returns library metadata reported by C_GetInfo.
 	Info() LibraryInfo
@@ -22,7 +25,16 @@ type Finalizer interface {
 	Finalize() error
 }
 
+// SlotEventWaiter is an optional interface a [Provider] may implement to
+// override C_WaitForSlotEvent. When unimplemented, C_WaitForSlotEvent with
+// CKF_DONT_BLOCK returns [ErrNoEvent] and blocking waits return
+// [ErrFunctionNotSupported].
+type SlotEventWaiter interface {
+	WaitForSlotEvent(dontBlock bool) (slotID uint64, err error)
+}
+
 // Slot represents a PKCS#11 slot (such as a smartcard reader or virtual HSM slot).
+// Embed [BaseSlot] to inherit sensible [SlotInfo] defaults.
 type Slot interface {
 	// ID returns the stable non-zero or zero-based slot identifier.
 	ID() uint64
@@ -32,7 +44,14 @@ type Slot interface {
 	Token() (Token, error)
 }
 
+// TokenInitializer is an optional [Slot] interface for C_InitToken. When
+// unimplemented, C_InitToken returns [ErrFunctionNotSupported].
+type TokenInitializer interface {
+	InitToken(soPIN []byte, label string) error
+}
+
 // Token represents a cryptographic token (such as a smartcard or software vault).
+// Embed [BaseToken] to inherit default [TokenInfo] and mechanism listing.
 type Token interface {
 	// Info returns token metadata reported by C_GetTokenInfo.
 	Info() TokenInfo
@@ -50,16 +69,44 @@ type MechanismLister interface {
 // Session represents an open PKCS#11 session on a [Token].
 //
 // Backends return standard [Object] values synthesized via [NewCertificateObject],
-// [NewKeyPairObjects], [NewMLKEMKeyPairObjects], or [NewRawObject]. Implement
-// any of the optional extension interfaces ([Authenticator], [PINManager],
-// [KeyGenerator], [ObjectManager], [RandomSource]) as needed.
+// [NewKeyPairObjects], [NewMLKEMKeyPairObjects], [NewMLDSAKeyPairObjects], or
+// [NewRawObject]. Implement any of the optional extension interfaces
+// ([Authenticator], [PINManager], [KeyGenerator], [ObjectManager],
+// [RandomSource], [AttributeResolver], [AttributeSetter], [ObjectSizer],
+// [ObjectCopier]) to override SDK defaults. Embed [BaseSession] for defaults.
 type Session interface {
 	// Close releases any per-session state.
 	Close() error
-	// Objects returns the objects visible in this session. Public objects
-	// (CKA_PRIVATE=false) should always be returned; private objects should be
-	// included once authenticated (or when login is not required).
+	// Objects returns the objects visible in this session. Note that when
+	// [TokenLoginRequired] is set in [TokenInfo.Flags], [Module] automatically
+	// hides objects with CKA_PRIVATE=true until C_Login succeeds.
 	Objects() ([]Object, error)
+}
+
+// AttributeResolver is an optional [Session] interface to dynamically supply
+// or override individual object attributes in C_GetAttributeValue before
+// falling back to the SDK's PKCS#11 v3.2 class defaults.
+type AttributeResolver interface {
+	GetAttribute(obj Object, typ AttributeType) (val []byte, ok bool, err error)
+}
+
+// AttributeSetter is an optional [Session] interface to handle C_SetAttributeValue
+// on token objects. When unimplemented, token objects return
+// [ErrAttributeReadOnly] while mutable session objects are updated by [Module].
+type AttributeSetter interface {
+	SetAttributeValue(obj Object, template []Attribute) error
+}
+
+// ObjectSizer is an optional [Session] interface to override C_GetObjectSize.
+// When unimplemented, [Module] sums the object's stored attribute value lengths.
+type ObjectSizer interface {
+	GetObjectSize(obj Object) (uint64, error)
+}
+
+// ObjectCopier is an optional [Session] interface to override C_CopyObject.
+// When unimplemented, [Module] copies copyable objects into session storage.
+type ObjectCopier interface {
+	CopyObject(obj Object, template []Attribute) (Object, error)
 }
 
 // Authenticator is an optional [Session] interface for PIN login and logout.
@@ -101,7 +148,7 @@ type ECDHKey interface {
 
 // Decapsulator is implemented by PKCS#11 v3.2 ML-KEM private keys supporting
 // C_DecapsulateKey (satisfied by Go stdlib *mlkem.DecapsulationKey768 and
-// *mlkem.DecapsulationKey1024, or a hardware YubiKey 6 ML-KEM key).
+// *mlkem.DecapsulationKey1024, or a hardware smartcard key).
 type Decapsulator interface {
 	Decapsulate(ciphertext []byte) (sharedKey []byte, err error)
 }

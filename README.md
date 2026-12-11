@@ -5,9 +5,10 @@ Build custom **PKCS#11 v3.2** (with full v3.0 and v2.40 compatibility) Cryptoki 
 ## Architecture
 
 - **`github.com/smartcard-go/pkcs11`** *(pure Go, zero cgo)*:
-  - Small backend interfaces (`Provider`, `Slot`, `Token`, `Session`) plus optional extensions (`Authenticator`, `PINManager`, `KeyGenerator`, `ObjectManager`, `RandomSource`, `MechanismLister`, `Finalizer`).
-  - Automatic PKCS#11 object and `CKA_*` attribute synthesis directly from Go standard-library types (`crypto.Signer`, `crypto.Decrypter`, `*x509.Certificate`, `*ecdh.PrivateKey`, `crypto/mlkem`).
-  - Full concurrency-safe PKCS#11 v3.2 `Module` state machine (sessions, object handles, `FindObjects`, two-pass buffer sizing, RSA PKCS#1 v1.5 / PSS / OAEP, ECDSA, Ed25519, ECDH, ML-KEM `EncapsulateKey`/`DecapsulateKey`, ML-DSA, Digest, `SessionCancel`).
+  - Minimal backend interfaces (`Provider`, `Slot`, `Token`, `Session`) plus embeddable defaults (`BaseProvider`, `BaseSlot`, `BaseToken`, `BaseSession`) so providers only implement the methods they need.
+  - Optional override interfaces (`Finalizer`, `SlotEventWaiter`, `TokenInitializer`, `MechanismLister`, `Authenticator`, `PINManager`, `KeyGenerator`, `ObjectManager`, `AttributeResolver`, `AttributeSetter`, `ObjectSizer`, `ObjectCopier`, `RandomSource`).
+  - Automatic PKCS#11 object and OASIS PKCS#11 v3.2 class-default `CKA_*` attribute synthesis directly from Go standard-library types (`crypto.Signer`, `crypto.Decrypter`, `*x509.Certificate`, `*ecdh.PrivateKey`, `crypto/mlkem`), eliminating missing-attribute warnings in `pkcs11-tool`, OpenSSL, and NSS.
+  - Full concurrency-safe PKCS#11 v3.2 `Module` state machine with SDK defaults for private object visibility filtering, session counts, two-pass buffer sizing, `C_GetAttributeValue`, `C_SetAttributeValue`, `C_GetObjectSize`, `C_CopyObject`, `C_WaitForSlotEvent`, RSA PKCS#1 v1.5 / PSS / OAEP, ECDSA, Ed25519, ECDH, ML-KEM `EncapsulateKey`/`DecapsulateKey`, ML-DSA, Digest, and `SessionCancel`.
 - **`github.com/smartcard-go/pkcs11/cabi`** *(cgo bridge)*:
   - Compiles against the vendored upstream OASIS PKCS#11 v3.20 headers (`cabi/include/pkcs11*.h`).
   - Exports all `C_*` Cryptoki symbols, `C_GetFunctionList` (v2.40), `C_GetInterfaceList`, and `C_GetInterface` (v3.2, v3.0, v2.40).
@@ -52,9 +53,14 @@ You can load the resulting library directly from OpenSSL (`pkcs11-provider`), `p
 ## Writing a Custom Backend
 
 ```go
+type myProvider struct { pkcs11.BaseProvider }
+type mySlot struct { pkcs11.BaseSlot; tok *myToken }
+type myToken struct { pkcs11.BaseToken }
+type mySession struct { pkcs11.BaseSession }
+
 func (s *mySession) Objects() ([]pkcs11.Object, error) {
 	// Synthesize PKCS#11 public/private key objects from any crypto.Signer
-	// (e.g. a PIV smartcard, YubiKey, Cloud KMS, or TPM):
+	// (e.g. a PIV smartcard, Cloud KMS, or TPM):
 	pub, priv := pkcs11.NewKeyPairObjects([]byte{0x01}, "Auth Key", mySigner)
 	cert := pkcs11.NewCertificateObject([]byte{0x01}, "Auth Key", myX509Cert)
 	return []pkcs11.Object{cert, pub, priv}, nil

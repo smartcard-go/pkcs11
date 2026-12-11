@@ -390,7 +390,7 @@ func (s *Session) GenerateKeyPair(mech pkcs11.Mechanism, pubTemplate, privTempla
 	}
 	s.token.mu.Unlock()
 
-	opts := []pkcs11.KeyOption{pkcs11.WithToken(isToken)}
+	opts := []pkcs11.KeyOption{pkcs11.WithToken(isToken), pkcs11.WithLocal(true)}
 	var pubObj, privObj pkcs11.Object
 
 	switch mech.Type {

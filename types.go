@@ -63,11 +63,18 @@ type TokenInfo struct {
 	Model           string
 	SerialNumber    string
 	Flags           TokenFlags
+	SessionCount    uint64
+	RWSessionCount  uint64
 	MinPINLen       uint64
 	MaxPINLen       uint64
 	HardwareVersion Version
 	FirmwareVersion Version
 }
+
+// WaitForSlotEvent flags (CKF_*).
+const (
+	WaitDontBlock uint64 = 0x00000001
+)
 
 // UserType identifies the Cryptoki user role (CK_USER_TYPE).
 type UserType uint64
@@ -153,34 +160,70 @@ const (
 type AttributeType uint64
 
 const (
-	AttrClass              AttributeType = 0x00000000
-	AttrToken              AttributeType = 0x00000001
-	AttrPrivate            AttributeType = 0x00000002
-	AttrLabel              AttributeType = 0x00000003
-	AttrValue              AttributeType = 0x00000011
-	AttrCertificateType    AttributeType = 0x00000080
-	AttrIssuer             AttributeType = 0x00000081
-	AttrSerialNumber       AttributeType = 0x00000082
-	AttrKeyType            AttributeType = 0x00000100
-	AttrSubject            AttributeType = 0x00000101
-	AttrID                 AttributeType = 0x00000102
-	AttrSensitive          AttributeType = 0x00000103
-	AttrEncrypt            AttributeType = 0x00000104
-	AttrDecrypt            AttributeType = 0x00000105
-	AttrSign               AttributeType = 0x00000108
-	AttrVerify             AttributeType = 0x0000010A
-	AttrDerive             AttributeType = 0x0000010C
-	AttrModulus            AttributeType = 0x00000120
-	AttrModulusBits        AttributeType = 0x00000121
-	AttrPublicExponent     AttributeType = 0x00000122
-	AttrValueLen           AttributeType = 0x00000161
-	AttrExtractable        AttributeType = 0x00000162
-	AttrECParams           AttributeType = 0x00000180
-	AttrECPoint            AttributeType = 0x00000181
-	AttrAlwaysAuthenticate AttributeType = 0x00000202
-	AttrParameterSet       AttributeType = 0x0000061D
-	AttrEncapsulate        AttributeType = 0x00000633
-	AttrDecapsulate        AttributeType = 0x00000634
+	AttrClass                   AttributeType = 0x00000000
+	AttrToken                   AttributeType = 0x00000001
+	AttrPrivate                 AttributeType = 0x00000002
+	AttrLabel                   AttributeType = 0x00000003
+	AttrUniqueID                AttributeType = 0x00000004
+	AttrApplication             AttributeType = 0x00000010
+	AttrValue                   AttributeType = 0x00000011
+	AttrObjectID                AttributeType = 0x00000012
+	AttrCertificateType         AttributeType = 0x00000080
+	AttrIssuer                  AttributeType = 0x00000081
+	AttrSerialNumber            AttributeType = 0x00000082
+	AttrTrusted                 AttributeType = 0x00000086
+	AttrCertificateCategory     AttributeType = 0x00000087
+	AttrJavaMIDPSecurityDomain  AttributeType = 0x00000088
+	AttrURL                     AttributeType = 0x00000089
+	AttrHashOfSubjectPublicKey  AttributeType = 0x0000008A
+	AttrHashOfIssuerPublicKey   AttributeType = 0x0000008B
+	AttrNameHashAlgorithm       AttributeType = 0x0000008C
+	AttrCheckValue              AttributeType = 0x00000090
+	AttrKeyType                 AttributeType = 0x00000100
+	AttrSubject                 AttributeType = 0x00000101
+	AttrID                      AttributeType = 0x00000102
+	AttrSensitive               AttributeType = 0x00000103
+	AttrEncrypt                 AttributeType = 0x00000104
+	AttrDecrypt                 AttributeType = 0x00000105
+	AttrWrap                    AttributeType = 0x00000106
+	AttrUnwrap                  AttributeType = 0x00000107
+	AttrSign                    AttributeType = 0x00000108
+	AttrSignRecover             AttributeType = 0x00000109
+	AttrVerify                  AttributeType = 0x0000010A
+	AttrVerifyRecover           AttributeType = 0x0000010B
+	AttrDerive                  AttributeType = 0x0000010C
+	AttrStartDate               AttributeType = 0x00000110
+	AttrEndDate                 AttributeType = 0x00000111
+	AttrModulus                 AttributeType = 0x00000120
+	AttrModulusBits             AttributeType = 0x00000121
+	AttrPublicExponent          AttributeType = 0x00000122
+	AttrPrivateExponent         AttributeType = 0x00000123
+	AttrPrime1                  AttributeType = 0x00000124
+	AttrPrime2                  AttributeType = 0x00000125
+	AttrExponent1               AttributeType = 0x00000126
+	AttrExponent2               AttributeType = 0x00000127
+	AttrCoefficient             AttributeType = 0x00000128
+	AttrPublicKeyInfo           AttributeType = 0x00000129
+	AttrValueLen                AttributeType = 0x00000161
+	AttrExtractable             AttributeType = 0x00000162
+	AttrLocal                   AttributeType = 0x00000163
+	AttrNeverExtractable        AttributeType = 0x00000164
+	AttrAlwaysSensitive         AttributeType = 0x00000165
+	AttrKeyGenMechanism         AttributeType = 0x00000166
+	AttrModifiable              AttributeType = 0x00000170
+	AttrCopyable                AttributeType = 0x00000171
+	AttrDestroyable             AttributeType = 0x00000172
+	AttrECParams                AttributeType = 0x00000180
+	AttrECPoint                 AttributeType = 0x00000181
+	AttrAlwaysAuthenticate      AttributeType = 0x00000202
+	AttrWrapWithTrusted         AttributeType = 0x00000210
+	AttrWrapTemplate            AttributeType = 0x40000211
+	AttrUnwrapTemplate          AttributeType = 0x40000212
+	AttrDeriveTemplate          AttributeType = 0x40000213
+	AttrAllowedMechanisms       AttributeType = 0x40000600
+	AttrParameterSet            AttributeType = 0x0000061D
+	AttrEncapsulate             AttributeType = 0x00000633
+	AttrDecapsulate             AttributeType = 0x00000634
 )
 
 // Attribute is a typed PKCS#11 attribute (CK_ATTRIBUTE).
@@ -232,6 +275,15 @@ func EncodeUlong(v uint64) []byte {
 	b := make([]byte, 8)
 	binary.NativeEndian.PutUint64(b, v)
 	return b
+}
+
+// EncodeUnavailableUlong encodes CK_UNAVAILABLE_INFORMATION (~0UL) using the
+// native C ABI width.
+func EncodeUnavailableUlong() []byte {
+	if UlongSize == 4 {
+		return EncodeUlong(0xFFFFFFFF)
+	}
+	return EncodeUlong(^uint64(0))
 }
 
 // DecodeUlong decodes a native-width CK_ULONG byte slice.

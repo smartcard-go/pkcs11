@@ -9,6 +9,7 @@ import (
 	"crypto/elliptic"
 	"crypto/mlkem"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/x509"
 	"encoding/asn1"
 	"math/big"
@@ -61,7 +62,7 @@ type Object struct {
 	MLDSAParamSet ParameterSet
 }
 
-// Attr returns the raw bytes for attribute type t, if present.
+// Attr returns the raw bytes for attribute type t, if explicitly present on o.
 func (o *Object) Attr(t AttributeType) ([]byte, bool) {
 	for i := len(o.Attributes) - 1; i >= 0; i-- {
 		if o.Attributes[i].Type == t {
@@ -82,10 +83,178 @@ func (o *Object) SetAttr(a Attribute) {
 	o.Attributes = append(o.Attributes, a)
 }
 
-// Match reports whether o satisfies every attribute in template.
+// EffectiveAttr returns the explicit attribute value for t on o if set, or the
+// OASIS PKCS#11 v3.2 class default from [Object.DefaultAttr] otherwise.
+func (o *Object) EffectiveAttr(t AttributeType) ([]byte, bool) {
+	if val, ok := o.Attr(t); ok {
+		return val, true
+	}
+	return o.DefaultAttr(t)
+}
+
+func (o *Object) boolAttr(t AttributeType, fallback bool) bool {
+	if v, ok := o.Attr(t); ok && len(v) == 1 {
+		return v[0] != 0
+	}
+	return fallback
+}
+
+// DefaultAttr returns the OASIS PKCS#11 v3.2 default attribute value for t
+// based on o's CKA_CLASS when the attribute was not explicitly populated.
+// Returns (nil, false) if t is not valid for o's class or CKA_CLASS is unset.
+func (o *Object) DefaultAttr(t AttributeType) ([]byte, bool) {
+	rawClass, ok := o.Attr(AttrClass)
+	if !ok {
+		return nil, false
+	}
+	clsVal, ok := DecodeUlong(rawClass)
+	if !ok {
+		return nil, false
+	}
+	cls := ObjectClass(clsVal)
+	switch cls {
+	case ClassData, ClassCertificate, ClassPublicKey, ClassPrivateKey, ClassSecretKey:
+	default:
+		return nil, false
+	}
+
+	// Common storage object defaults (PKCS#11 v3.2 §4.4).
+	switch t {
+	case AttrToken:
+		return []byte{0}, true
+	case AttrPrivate:
+		return []byte{0}, true
+	case AttrModifiable:
+		return []byte{0}, true
+	case AttrCopyable:
+		return []byte{0}, true
+	case AttrDestroyable:
+		return []byte{0}, true
+	case AttrLabel:
+		return []byte{}, true
+	case AttrUniqueID:
+		return []byte(o.UniqueKey), true
+	}
+
+	// Common key object defaults (PKCS#11 v3.2 §4.7).
+	if cls == ClassPublicKey || cls == ClassPrivateKey || cls == ClassSecretKey {
+		switch t {
+		case AttrID, AttrStartDate, AttrEndDate, AttrAllowedMechanisms:
+			return []byte{}, true
+		case AttrDerive, AttrLocal:
+			return []byte{0}, true
+		case AttrKeyGenMechanism:
+			return EncodeUnavailableUlong(), true
+		}
+	}
+
+	switch cls {
+	case ClassPublicKey:
+		switch t {
+		case AttrSubject, AttrWrapTemplate:
+			return []byte{}, true
+		case AttrEncrypt, AttrVerify, AttrVerifyRecover, AttrWrap, AttrTrusted, AttrEncapsulate:
+			return []byte{0}, true
+		case AttrPublicKeyInfo:
+			if o.PublicKey != nil {
+				if der, err := x509.MarshalPKIXPublicKey(o.PublicKey); err == nil {
+					return der, true
+				}
+			}
+			return []byte{}, true
+		}
+
+	case ClassPrivateKey:
+		switch t {
+		case AttrSubject, AttrUnwrapTemplate:
+			return []byte{}, true
+		case AttrSensitive, AttrAlwaysSensitive:
+			if cls == ClassPrivateKey && t == AttrSensitive {
+				return []byte{1}, true
+			}
+			if o.boolAttr(AttrSensitive, true) {
+				return []byte{1}, true
+			}
+			return []byte{0}, true
+		case AttrExtractable:
+			return []byte{0}, true
+		case AttrNeverExtractable:
+			if !o.boolAttr(AttrExtractable, false) {
+				return []byte{1}, true
+			}
+			return []byte{0}, true
+		case AttrDecrypt, AttrSign, AttrSignRecover, AttrUnwrap,
+			AttrWrapWithTrusted, AttrAlwaysAuthenticate, AttrDecapsulate:
+			return []byte{0}, true
+		case AttrPublicKeyInfo:
+			if o.PublicKey != nil {
+				if der, err := x509.MarshalPKIXPublicKey(o.PublicKey); err == nil {
+					return der, true
+				}
+			}
+			return []byte{}, true
+		}
+
+	case ClassCertificate:
+		switch t {
+		case AttrTrusted:
+			return []byte{0}, true
+		case AttrCertificateCategory, AttrJavaMIDPSecurityDomain:
+			return EncodeUlong(0), true
+		case AttrURL, AttrHashOfSubjectPublicKey, AttrHashOfIssuerPublicKey,
+			AttrStartDate, AttrEndDate, AttrPublicKeyInfo:
+			return []byte{}, true
+		case AttrNameHashAlgorithm:
+			return EncodeUlong(uint64(MechSHA1)), true
+		case AttrCheckValue:
+			if val, ok := o.Attr(AttrValue); ok && len(val) > 0 {
+				sum := sha1.Sum(val)
+				return sum[:3], true
+			}
+			return []byte{}, true
+		}
+
+	case ClassSecretKey:
+		switch t {
+		case AttrSensitive:
+			return []byte{0}, true
+		case AttrExtractable:
+			return []byte{1}, true
+		case AttrAlwaysSensitive:
+			if o.boolAttr(AttrSensitive, false) {
+				return []byte{1}, true
+			}
+			return []byte{0}, true
+		case AttrNeverExtractable:
+			if !o.boolAttr(AttrExtractable, true) {
+				return []byte{1}, true
+			}
+			return []byte{0}, true
+		case AttrEncrypt, AttrDecrypt, AttrSign, AttrVerify, AttrWrap, AttrUnwrap,
+			AttrTrusted, AttrWrapWithTrusted:
+			return []byte{0}, true
+		case AttrCheckValue, AttrWrapTemplate, AttrUnwrapTemplate, AttrDeriveTemplate:
+			return []byte{}, true
+		}
+
+	case ClassData:
+		switch t {
+		case AttrApplication, AttrObjectID, AttrValue:
+			return []byte{}, true
+		}
+	}
+
+	return nil, false
+}
+
+// Match reports whether o satisfies every attribute in template, consulting
+// OASIS PKCS#11 v3.2 class defaults when an attribute is not explicitly stored.
 func (o *Object) Match(template []Attribute) bool {
 	for _, want := range template {
-		got, ok := o.Attr(want.Type)
+		if o.SensitiveAttributes[want.Type] {
+			return false
+		}
+		got, ok := o.EffectiveAttr(want.Type)
 		if !ok || !bytes.Equal(got, want.Value) {
 			return false
 		}
@@ -100,11 +269,31 @@ type keyOptions struct {
 	token              bool
 	private            bool
 	alwaysAuthenticate bool
+	local              *bool
+	modifiable         *bool
+	copyable           *bool
+	destroyable        *bool
 	decrypter          crypto.Decrypter
 	ecdhKey            ECDHKey
 	subject            []byte
 	extraPub           []Attribute
 	extraPriv          []Attribute
+}
+
+func (cfg *keyOptions) appendOptionalFlags(dst ...*[]Attribute) {
+	apply := func(typ AttributeType, v *bool) {
+		if v == nil {
+			return
+		}
+		a := AttrBool(typ, *v)
+		for _, slicePtr := range dst {
+			*slicePtr = append(*slicePtr, a)
+		}
+	}
+	apply(AttrLocal, cfg.local)
+	apply(AttrModifiable, cfg.modifiable)
+	apply(AttrCopyable, cfg.copyable)
+	apply(AttrDestroyable, cfg.destroyable)
 }
 
 // WithToken sets CKA_TOKEN (defaults to true).
@@ -115,6 +304,27 @@ func WithPrivate(v bool) KeyOption { return func(o *keyOptions) { o.private = v 
 
 // WithAlwaysAuthenticate sets CKA_ALWAYS_AUTHENTICATE=true on the private key.
 func WithAlwaysAuthenticate() KeyOption { return func(o *keyOptions) { o.alwaysAuthenticate = true } }
+
+// WithLocal sets CKA_LOCAL on synthesized public and private key objects
+// (e.g. true when generated on-token via C_GenerateKeyPair).
+func WithLocal(v bool) KeyOption {
+	return func(o *keyOptions) { o.local = &v }
+}
+
+// WithModifiable sets CKA_MODIFIABLE on synthesized key objects.
+func WithModifiable(v bool) KeyOption {
+	return func(o *keyOptions) { o.modifiable = &v }
+}
+
+// WithCopyable sets CKA_COPYABLE on synthesized key objects.
+func WithCopyable(v bool) KeyOption {
+	return func(o *keyOptions) { o.copyable = &v }
+}
+
+// WithDestroyable sets CKA_DESTROYABLE on synthesized key objects.
+func WithDestroyable(v bool) KeyOption {
+	return func(o *keyOptions) { o.destroyable = &v }
+}
 
 // WithDecrypter attaches a crypto.Decrypter (e.g. RSA decryption) to the private key.
 func WithDecrypter(d crypto.Decrypter) KeyOption { return func(o *keyOptions) { o.decrypter = d } }
@@ -139,20 +349,24 @@ func WithExtraAttributes(attrs ...Attribute) KeyOption {
 // an [*x509.Certificate] with all standard PKCS#11 attributes populated.
 func NewCertificateObject(id []byte, label string, cert *x509.Certificate) Object {
 	serialDER, _ := asn1.Marshal(cert.SerialNumber)
+	attrs := []Attribute{
+		AttrUlong(AttrClass, uint64(ClassCertificate)),
+		AttrUlong(AttrCertificateType, uint64(CertX509)),
+		AttrBool(AttrToken, true),
+		AttrBool(AttrPrivate, false),
+		AttrBytes(AttrID, id),
+		AttrString(AttrLabel, label),
+		AttrBytes(AttrSubject, cert.RawSubject),
+		AttrBytes(AttrIssuer, cert.RawIssuer),
+		AttrBytes(AttrSerialNumber, serialDER),
+		AttrBytes(AttrValue, cert.Raw),
+	}
+	if len(cert.RawSubjectPublicKeyInfo) > 0 {
+		attrs = append(attrs, AttrBytes(AttrPublicKeyInfo, cert.RawSubjectPublicKeyInfo))
+	}
 	return Object{
-		UniqueKey: "cert:" + string(id) + ":" + label,
-		Attributes: []Attribute{
-			AttrUlong(AttrClass, uint64(ClassCertificate)),
-			AttrUlong(AttrCertificateType, uint64(CertX509)),
-			AttrBool(AttrToken, true),
-			AttrBool(AttrPrivate, false),
-			AttrBytes(AttrID, id),
-			AttrString(AttrLabel, label),
-			AttrBytes(AttrSubject, cert.RawSubject),
-			AttrBytes(AttrIssuer, cert.RawIssuer),
-			AttrBytes(AttrSerialNumber, serialDER),
-			AttrBytes(AttrValue, cert.Raw),
-		},
+		UniqueKey:  "cert:" + string(id) + ":" + label,
+		Attributes: attrs,
 	}
 }
 
@@ -176,7 +390,6 @@ func NewKeyPairObjects(id []byte, label string, signer crypto.Signer, opts ...Ke
 		pub = cfg.ecdhKey.Public()
 	}
 
-	// Automatically expose stdlib *rsa.PrivateKey as Decrypter and *ecdsa.PrivateKey / *ecdh.PrivateKey as ECDH.
 	if cfg.decrypter == nil {
 		if d, ok := signer.(crypto.Decrypter); ok {
 			cfg.decrypter = d
@@ -228,12 +441,23 @@ func NewKeyPairObjects(id []byte, label string, signer crypto.Signer, opts ...Ke
 		basePub = append(basePub, AttrBytes(AttrSubject, cfg.subject))
 		basePriv = append(basePriv, AttrBytes(AttrSubject, cfg.subject))
 	}
+	cfg.appendOptionalFlags(&basePub, &basePriv)
 
 	// Include public key parameters on the private key too (required by OpenSSL/OpenSSH/NSS).
 	basePub = append(basePub, pubAttrs...)
 	basePriv = append(basePriv, pubAttrs...)
 	basePub = append(basePub, cfg.extraPub...)
 	basePriv = append(basePriv, cfg.extraPriv...)
+
+	sens := map[AttributeType]bool{AttrValue: true}
+	if keyType == KeyRSA {
+		sens[AttrPrivateExponent] = true
+		sens[AttrPrime1] = true
+		sens[AttrPrime2] = true
+		sens[AttrExponent1] = true
+		sens[AttrExponent2] = true
+		sens[AttrCoefficient] = true
+	}
 
 	pubObj = Object{
 		UniqueKey:  "pub:" + string(id) + ":" + label,
@@ -243,7 +467,7 @@ func NewKeyPairObjects(id []byte, label string, signer crypto.Signer, opts ...Ke
 	privObj = Object{
 		UniqueKey:           "priv:" + string(id) + ":" + label,
 		Attributes:          basePriv,
-		SensitiveAttributes: map[AttributeType]bool{AttrValue: true},
+		SensitiveAttributes: sens,
 		PublicKey:           pub,
 		Signer:              signer,
 		Decrypter:           cfg.decrypter,
@@ -285,6 +509,7 @@ func NewMLKEMKeyPairObjects(id []byte, label string, paramSet ParameterSet, enca
 		AttrBytes(AttrID, id),
 		AttrString(AttrLabel, label),
 	}
+	cfg.appendOptionalFlags(&pubAttrs, &privAttrs)
 	pubAttrs = append(pubAttrs, cfg.extraPub...)
 	privAttrs = append(privAttrs, cfg.extraPriv...)
 
@@ -337,6 +562,7 @@ func NewMLDSAKeyPairObjects(id []byte, label string, paramSet ParameterSet, rawP
 		AttrBytes(AttrID, id),
 		AttrString(AttrLabel, label),
 	}
+	cfg.appendOptionalFlags(&pubAttrs, &privAttrs)
 	pubAttrs = append(pubAttrs, cfg.extraPub...)
 	privAttrs = append(privAttrs, cfg.extraPriv...)
 

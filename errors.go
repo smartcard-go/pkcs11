@@ -24,6 +24,7 @@ const (
 	ErrGeneralError               RV = 0x00000005
 	ErrFunctionFailed             RV = 0x00000006
 	ErrArgumentsBad               RV = 0x00000007
+	ErrNoEvent                    RV = 0x00000008
 	ErrAttributeReadOnly          RV = 0x00000010
 	ErrAttributeSensitive         RV = 0x00000011
 	ErrAttributeTypeInvalid       RV = 0x00000012
@@ -88,6 +89,7 @@ var rvNames = map[RV]string{
 	ErrGeneralError:               "CKR_GENERAL_ERROR",
 	ErrFunctionFailed:             "CKR_FUNCTION_FAILED",
 	ErrArgumentsBad:               "CKR_ARGUMENTS_BAD",
+	ErrNoEvent:                    "CKR_NO_EVENT",
 	ErrAttributeReadOnly:          "CKR_ATTRIBUTE_READ_ONLY",
 	ErrAttributeSensitive:         "CKR_ATTRIBUTE_SENSITIVE",
 	ErrAttributeTypeInvalid:       "CKR_ATTRIBUTE_TYPE_INVALID",
