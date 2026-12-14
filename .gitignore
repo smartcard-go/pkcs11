@@ -5,3 +5,4 @@
 *.h
 !cabi/pkcs11_bridge.h
 !cabi/include/*.h
+!client/client_bridge.h
