@@ -3,10 +3,13 @@ package pkcs11_test
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/asn1"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/smartcard-go/pkcs11"
@@ -770,6 +773,141 @@ func TestSDKDefaultsAndOverrides(t *testing.T) {
 	urlRes, err := m2.GetAttributeValue(s2, post[1], []pkcs11.AttributeType{pkcs11.AttrURL})
 	if err != nil || string(urlRes[0].Value) != "https://smartcard-go.dev/custom" {
 		t.Fatalf("AttributeResolver AttrURL = %+v, err=%v", urlRes, err)
+	}
+}
+
+type mldsaCtxSigner struct {
+	*mldsa.PrivateKey
+}
+
+func (s mldsaCtxSigner) SignWithContext(msg, ctx []byte) ([]byte, error) {
+	return s.Sign(nil, msg, &mldsa.Options{Context: string(ctx)})
+}
+
+func assertPrintableASCII(t *testing.T, label string, b []byte) {
+	t.Helper()
+	if len(b) == 0 {
+		t.Fatalf("%s is empty", label)
+	}
+	for i, c := range b {
+		if c < 0x20 || c > 0x7e {
+			t.Fatalf("%s contains non-printable byte 0x%02x at %d (%q)", label, c, i, b)
+		}
+	}
+}
+
+func TestMLDSAVerifyAndHexUniqueID(t *testing.T) {
+	sk, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := []byte{0x9a}
+	idHex := hex.EncodeToString(id)
+	pubObj, privObj := pkcs11.NewMLDSAKeyPairObjects(
+		id,
+		"ML-DSA-65",
+		pkcs11.ParamMLDSA65,
+		sk.PublicKey().Bytes(),
+		mldsaCtxSigner{sk},
+	)
+
+	m := pkcs11.NewModule(&minimalProvider{
+		slot: &minimalSlot{
+			BaseSlot: pkcs11.BaseSlot{SlotID: 0, Flags: pkcs11.SlotTokenPresent},
+			tok:      &minimalToken{objs: []pkcs11.Object{pubObj, privObj}},
+		},
+	})
+	if err := m.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Finalize() }()
+
+	hSess, err := m.OpenSession(0, pkcs11.SessionSerialSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hPub := findOne(t, m, hSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassPublicKey)), pkcs11.AttrString(pkcs11.AttrLabel, "ML-DSA-65"))
+	hPriv := findOne(t, m, hSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassPrivateKey)), pkcs11.AttrString(pkcs11.AttrLabel, "ML-DSA-65"))
+
+	// Printable hex UniqueKey / CKA_UNIQUE_ID checks.
+	pubUIDRes, err := m.GetAttributeValue(hSess, hPub, []pkcs11.AttributeType{pkcs11.AttrUniqueID})
+	if err != nil {
+		t.Fatalf("pub AttrUniqueID: %v", err)
+	}
+	privUIDRes, err := m.GetAttributeValue(hSess, hPriv, []pkcs11.AttributeType{pkcs11.AttrUniqueID})
+	if err != nil {
+		t.Fatalf("priv AttrUniqueID: %v", err)
+	}
+	assertPrintableASCII(t, "pub UniqueID", pubUIDRes[0].Value)
+	assertPrintableASCII(t, "priv UniqueID", privUIDRes[0].Value)
+	if !strings.Contains(string(pubUIDRes[0].Value), idHex) || !strings.Contains(string(privUIDRes[0].Value), idHex) {
+		t.Fatalf("UniqueIDs missing hex id %q: pub=%q priv=%q", idHex, pubUIDRes[0].Value, privUIDRes[0].Value)
+	}
+	if bytes.Equal(pubUIDRes[0].Value, privUIDRes[0].Value) {
+		t.Fatalf("pub and priv UniqueID collided: %q", pubUIDRes[0].Value)
+	}
+
+	// Verify certificate object UniqueID in memtoken uses "cert:<hex>:" too.
+	mMem, hMemSess := newTestModule(t)
+	hCert := findOne(t, mMem, hMemSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassCertificate)), pkcs11.AttrString(pkcs11.AttrLabel, "RSA-2048"))
+	certUIDRes, err := mMem.GetAttributeValue(hMemSess, hCert, []pkcs11.AttributeType{pkcs11.AttrUniqueID})
+	if err != nil {
+		t.Fatalf("cert AttrUniqueID: %v", err)
+	}
+	assertPrintableASCII(t, "cert UniqueID", certUIDRes[0].Value)
+	if !strings.HasPrefix(string(certUIDRes[0].Value), "cert:01:") {
+		t.Fatalf("cert UniqueID = %q, want prefix \"cert:01:\"", certUIDRes[0].Value)
+	}
+
+	msg := []byte("fips-204-ml-dsa-verification")
+
+	// 1. Plain CKM_ML_DSA sign + verify.
+	if err := m.SignInit(hSess, pkcs11.Mechanism{Type: pkcs11.MechMLDSA}, hPriv); err != nil {
+		t.Fatalf("SignInit(plain): %v", err)
+	}
+	sigPlain, err := m.Sign(hSess, msg)
+	if err != nil {
+		t.Fatalf("Sign(plain): %v", err)
+	}
+	if err := m.VerifyInit(hSess, pkcs11.Mechanism{Type: pkcs11.MechMLDSA}, hPub); err != nil {
+		t.Fatalf("VerifyInit(plain): %v", err)
+	}
+	if err := m.Verify(hSess, msg, sigPlain); err != nil {
+		t.Fatalf("Verify(plain): %v", err)
+	}
+
+	// Tampered signature must yield ErrSignatureInvalid.
+	tampered := bytes.Clone(sigPlain)
+	tampered[0] ^= 0xff
+	if err := m.VerifyInit(hSess, pkcs11.Mechanism{Type: pkcs11.MechMLDSA}, hPub); err != nil {
+		t.Fatalf("VerifyInit(tampered): %v", err)
+	}
+	if err := m.Verify(hSess, msg, tampered); !errors.Is(err, pkcs11.ErrSignatureInvalid) {
+		t.Fatalf("Verify(tampered) = %v, want ErrSignatureInvalid", err)
+	}
+
+	// 2. CKM_ML_DSA with SignAdditionalContext.
+	ctxParam := &pkcs11.SignAdditionalContext{Context: []byte("smartcard-go-ctx")}
+	if err := m.SignInit(hSess, pkcs11.Mechanism{Type: pkcs11.MechMLDSA, Parameter: ctxParam}, hPriv); err != nil {
+		t.Fatalf("SignInit(ctx): %v", err)
+	}
+	sigCtx, err := m.Sign(hSess, msg)
+	if err != nil {
+		t.Fatalf("Sign(ctx): %v", err)
+	}
+	if err := m.VerifyInit(hSess, pkcs11.Mechanism{Type: pkcs11.MechMLDSA, Parameter: ctxParam}, hPub); err != nil {
+		t.Fatalf("VerifyInit(ctx): %v", err)
+	}
+	if err := m.Verify(hSess, msg, sigCtx); err != nil {
+		t.Fatalf("Verify(ctx): %v", err)
+	}
+	// Mismatched context must fail verification.
+	if err := m.VerifyInit(hSess, pkcs11.Mechanism{Type: pkcs11.MechMLDSA}, hPub); err != nil {
+		t.Fatalf("VerifyInit(wrong ctx): %v", err)
+	}
+	if err := m.Verify(hSess, msg, sigCtx); !errors.Is(err, pkcs11.ErrSignatureInvalid) {
+		t.Fatalf("Verify(wrong ctx) = %v, want ErrSignatureInvalid", err)
 	}
 }
 

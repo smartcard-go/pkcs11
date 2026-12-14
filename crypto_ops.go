@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
@@ -134,6 +135,14 @@ func (op *activeOp) finishSign() ([]byte, error) {
 }
 
 func initVerifyOp(mech Mechanism, obj *Object) (*activeOp, error) {
+	if mech.Type == MechMLDSA {
+		if len(obj.MLDSAPubKey) == 0 {
+			if _, ok := obj.PublicKey.(*mldsa.PublicKey); !ok {
+				return nil, ErrKeyFunctionNotPermitted
+			}
+		}
+		return &activeOp{mech: mech, obj: obj}, nil
+	}
 	if obj.PublicKey == nil {
 		return nil, ErrKeyFunctionNotPermitted
 	}
@@ -160,6 +169,35 @@ func initVerifyOp(mech Mechanism, obj *Object) (*activeOp, error) {
 }
 
 func (op *activeOp) finishVerify(sig []byte) error {
+	if op.mech.Type == MechMLDSA {
+		pub, ok := op.obj.PublicKey.(*mldsa.PublicKey)
+		if !ok || pub == nil {
+			var params mldsa.Parameters
+			switch op.obj.MLDSAParamSet {
+			case ParamMLDSA44:
+				params = mldsa.MLDSA44()
+			case ParamMLDSA65:
+				params = mldsa.MLDSA65()
+			case ParamMLDSA87:
+				params = mldsa.MLDSA87()
+			default:
+				return ErrKeyTypeInconsistent
+			}
+			var err error
+			pub, err = mldsa.NewPublicKey(params, op.obj.MLDSAPubKey)
+			if err != nil {
+				return ErrKeyHandleInvalid
+			}
+		}
+		var mopts *mldsa.Options
+		if p, ok := op.mech.Parameter.(*SignAdditionalContext); ok && p != nil && len(p.Context) > 0 {
+			mopts = &mldsa.Options{Context: string(p.Context)}
+		}
+		if err := mldsa.Verify(pub, op.buf, sig, mopts); err != nil {
+			return ErrSignatureInvalid
+		}
+		return nil
+	}
 	switch pub := op.obj.PublicKey.(type) {
 	case *rsa.PublicKey:
 		switch op.mech.Type {

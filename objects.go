@@ -12,6 +12,7 @@ import (
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/asn1"
+	"encoding/hex"
 	"math/big"
 )
 
@@ -365,7 +366,7 @@ func NewCertificateObject(id []byte, label string, cert *x509.Certificate) Objec
 		attrs = append(attrs, AttrBytes(AttrPublicKeyInfo, cert.RawSubjectPublicKeyInfo))
 	}
 	return Object{
-		UniqueKey:  "cert:" + string(id) + ":" + label,
+		UniqueKey:  "cert:" + hex.EncodeToString(id) + ":" + label,
 		Attributes: attrs,
 	}
 }
@@ -459,13 +460,14 @@ func NewKeyPairObjects(id []byte, label string, signer crypto.Signer, opts ...Ke
 		sens[AttrCoefficient] = true
 	}
 
+	hexID := hex.EncodeToString(id)
 	pubObj = Object{
-		UniqueKey:  "pub:" + string(id) + ":" + label,
+		UniqueKey:  "pub:" + hexID + ":" + label,
 		Attributes: basePub,
 		PublicKey:  pub,
 	}
 	privObj = Object{
-		UniqueKey:           "priv:" + string(id) + ":" + label,
+		UniqueKey:           "priv:" + hexID + ":" + label,
 		Attributes:          basePriv,
 		SensitiveAttributes: sens,
 		PublicKey:           pub,
@@ -513,14 +515,15 @@ func NewMLKEMKeyPairObjects(id []byte, label string, paramSet ParameterSet, enca
 	pubAttrs = append(pubAttrs, cfg.extraPub...)
 	privAttrs = append(privAttrs, cfg.extraPriv...)
 
+	hexID := hex.EncodeToString(id)
 	pubObj = Object{
-		UniqueKey:     "pub:mlkem:" + string(id) + ":" + label,
+		UniqueKey:     "pub:mlkem:" + hexID + ":" + label,
 		Attributes:    pubAttrs,
 		MLKEMEncapKey: bytes.Clone(encapKey),
 		MLKEMParamSet: paramSet,
 	}
 	privObj = Object{
-		UniqueKey:           "priv:mlkem:" + string(id) + ":" + label,
+		UniqueKey:           "priv:mlkem:" + hexID + ":" + label,
 		Attributes:          privAttrs,
 		SensitiveAttributes: map[AttributeType]bool{AttrValue: true},
 		Decapsulator:        decap,
@@ -566,14 +569,15 @@ func NewMLDSAKeyPairObjects(id []byte, label string, paramSet ParameterSet, rawP
 	pubAttrs = append(pubAttrs, cfg.extraPub...)
 	privAttrs = append(privAttrs, cfg.extraPriv...)
 
+	hexID := hex.EncodeToString(id)
 	pubObj = Object{
-		UniqueKey:     "pub:mldsa:" + string(id) + ":" + label,
+		UniqueKey:     "pub:mldsa:" + hexID + ":" + label,
 		Attributes:    pubAttrs,
 		MLDSAPubKey:   bytes.Clone(rawPub),
 		MLDSAParamSet: paramSet,
 	}
 	privObj = Object{
-		UniqueKey:           "priv:mldsa:" + string(id) + ":" + label,
+		UniqueKey:           "priv:mldsa:" + hexID + ":" + label,
 		Attributes:          privAttrs,
 		SensitiveAttributes: map[AttributeType]bool{AttrValue: true},
 		Signer:              signer,
