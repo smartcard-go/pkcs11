@@ -14,6 +14,10 @@ Build custom **PKCS#11 v3.2** (with full v3.0 and v2.40 compatibility) Cryptoki 
   - Exports all `C_*` Cryptoki symbols, `C_GetFunctionList` (v2.40), `C_GetInterfaceList`, and `C_GetInterface` (v3.2, v3.0, v2.40).
 - **`github.com/smartcard-go/pkcs11/filetoken`** *(pure Go filesystem-backed reference backend)*:
   - Complete persistent `Provider` storing salted PBKDF2-SHA256 PIN hashes, keys, X.509 certificates, and data objects on disk (`PKCS11_FILETOKEN_DIR`, defaulting to `$XDG_CONFIG_HOME/smartcard-go/filetoken`), pre-seeded with RSA-2048 (+ self-signed X.509 certificate), ECDSA P-256, Ed25519, X25519, and ML-KEM-768 keys.
+- **`github.com/smartcard-go/pkcs11/uri`** *(pure Go, zero cgo)*:
+  - RFC 7512 PKCS#11 URI parser, canonical formatter (`String` / `Redacted`), library/slot/token matchers, search template builder, and `pin-value` / `file:` `pin-source` resolver.
+- **`github.com/smartcard-go/pkcs11/client`** *(cgo PKCS#11 v3.2 / v2.40 consumer)*:
+  - Dynamically loads any PKCS#11 `.so`/`.dylib`/`.dll` (`C_GetInterface` v3.2 with automatic fallback to v2.40 `C_GetFunctionList`) and exposes concurrency-safe `Module` / `Session` bindings, RFC 7512 `OpenURI` / `FindByURI`, and Go `crypto.Signer`, `crypto.Decrypter`, ECDH, ML-DSA (with FIPS 204 context), and ML-KEM `EncapsulateMLKEM` / `DecapsulateMLKEM` adapters.
 
 ## Quick Start: Build a Loadable PKCS#11 Module
 

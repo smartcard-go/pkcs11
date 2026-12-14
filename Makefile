@@ -14,7 +14,7 @@ test:
 	go test -v -count=1 -race ./...
 
 test-pure:
-	CGO_ENABLED=0 go test -v -count=1 . ./filetoken
+	CGO_ENABLED=0 go test -v -count=1 . ./filetoken ./uri
 
 vet:
 	go vet ./...

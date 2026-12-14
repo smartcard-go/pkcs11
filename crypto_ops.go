@@ -102,7 +102,8 @@ func (op *activeOp) finishSign() ([]byte, error) {
 		return signer.Sign(rand.Reader, digest, pssOpts)
 
 	case MechECDSA:
-		derSig, err := signer.Sign(rand.Reader, op.buf, crypto.Hash(0))
+		h := ecdsaHashForDigest(op.buf, signer.Public())
+		derSig, err := signer.Sign(rand.Reader, op.buf, h)
 		if err != nil {
 			return nil, err
 		}
@@ -449,6 +450,28 @@ func derECDSAToPKCS11(der []byte, pub crypto.PublicKey) ([]byte, error) {
 	rs.R.FillBytes(out[:n])
 	rs.S.FillBytes(out[n:])
 	return out, nil
+}
+
+func ecdsaHashForDigest(digest []byte, pub crypto.PublicKey) crypto.Hash {
+	switch len(digest) {
+	case crypto.SHA1.Size():
+		return crypto.SHA1
+	case crypto.SHA256.Size():
+		return crypto.SHA256
+	case crypto.SHA384.Size():
+		return crypto.SHA384
+	case crypto.SHA512.Size():
+		return crypto.SHA512
+	}
+	if ecPub, ok := pub.(*ecdsa.PublicKey); ok && ecPub.Curve != nil {
+		switch ecPub.Curve.Params().BitSize {
+		case 384:
+			return crypto.SHA384
+		case 521:
+			return crypto.SHA512
+		}
+	}
+	return crypto.SHA256
 }
 
 var digestInfoTable = []struct {
