@@ -3,6 +3,7 @@
 package cabi_test
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -58,15 +59,62 @@ static int find_one(CK_FUNCTION_LIST_3_2_PTR f, CK_SESSION_HANDLE sess, CK_OBJEC
     return 0;
 }
 
+static int verify_persisted(CK_FUNCTION_LIST_3_2_PTR f) {
+    CK_C_INITIALIZE_ARGS initArgs;
+    memset(&initArgs, 0, sizeof(initArgs));
+    initArgs.flags = CKF_OS_LOCKING_OK;
+    CHECK(f->C_Initialize(&initArgs));
+
+    CK_ULONG slotCount = 0;
+    CHECK(f->C_GetSlotList(CK_TRUE, NULL_PTR, &slotCount));
+    CHECK_EQ(slotCount, 1);
+    CK_SLOT_ID slotID = 99;
+    CHECK(f->C_GetSlotList(CK_TRUE, &slotID, &slotCount));
+    CHECK_EQ(slotID, 0);
+
+    CK_SESSION_HANDLE sess = 0;
+    CHECK(f->C_OpenSession(slotID, CKF_SERIAL_SESSION, NULL_PTR, NULL_PTR, &sess));
+    const char *pin = "123456";
+    CHECK(f->C_Login(sess, CKU_USER, (CK_UTF8CHAR_PTR)pin, (CK_ULONG)strlen(pin)));
+
+    CK_OBJECT_HANDLE genPub = 0, genPriv = 0;
+    if (find_one(f, sess, CKO_PUBLIC_KEY, "c-generated-ec", &genPub)) return 1;
+    if (find_one(f, sess, CKO_PRIVATE_KEY, "c-generated-ec", &genPriv)) return 1;
+
+    const CK_BYTE msg[] = "cross-process persisted key check";
+    CK_ULONG msgLen = (CK_ULONG)(sizeof(msg) - 1);
+    CK_MECHANISM ecMech = { CKM_ECDSA_SHA256, NULL_PTR, 0 };
+    CK_BYTE ecSig[64];
+    CK_ULONG ecSigLen = sizeof(ecSig);
+    CHECK(f->C_SignInit(sess, &ecMech, genPriv));
+    CHECK(f->C_Sign(sess, (CK_BYTE_PTR)msg, msgLen, ecSig, &ecSigLen));
+    CHECK(f->C_VerifyInit(sess, &ecMech, genPub));
+    CHECK(f->C_Verify(sess, (CK_BYTE_PTR)msg, msgLen, ecSig, ecSigLen));
+
+    CHECK(f->C_Logout(sess));
+    CHECK(f->C_CloseSession(sess));
+    CHECK(f->C_Finalize(NULL_PTR));
+    printf("PKCS#11 v3.2 cross-process persistence E2E OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <lib.so>\n", argv[0]);
+    if (argc < 2 || argc > 3) {
+        fprintf(stderr, "usage: %s <lib.so> [--verify-persisted]\n", argv[0]);
         return 2;
     }
     void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!dl) {
         fprintf(stderr, "dlopen(%s): %s\n", argv[1], dlerror());
         return 1;
+    }
+
+    if (argc == 3 && strcmp(argv[2], "--verify-persisted") == 0) {
+        CK_C_GetInterface get_if = (CK_C_GetInterface)dlsym(dl, "C_GetInterface");
+        if (!get_if) { fprintf(stderr, "missing C_GetInterface\n"); return 1; }
+        CK_INTERFACE_PTR iface = NULL_PTR;
+        CHECK(get_if(NULL_PTR, NULL_PTR, &iface, 0));
+        return verify_persisted((CK_FUNCTION_LIST_3_2_PTR)iface->pFunctionList);
     }
 
     /* ---- 1. Test PKCS#11 v2.40 C_GetFunctionList ---- */
@@ -132,7 +180,7 @@ int main(int argc, char **argv) {
 
     CK_TOKEN_INFO tInfo;
     CHECK(f->C_GetTokenInfo(slotID, &tInfo));
-    if (memcmp(tInfo.label, "smartcard-go memtoken           ", 32) != 0) {
+    if (memcmp(tInfo.label, "smartcard-go filetoken          ", 32) != 0) {
         fprintf(stderr, "unexpected token label: '%.32s'\n", tInfo.label);
         return 1;
     }
@@ -360,6 +408,25 @@ int main(int argc, char **argv) {
 }
 `
 
+func buildFileModule(t *testing.T, dir string) string {
+	t.Helper()
+	ext := ".so"
+	if runtime.GOOS == "darwin" {
+		ext = ".dylib"
+	}
+	soPath := filepath.Join(dir, "libfiletoken_pkcs11"+ext)
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildCmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", soPath, "./example/filemodule")
+	buildCmd.Dir = repoRoot
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build -buildmode=c-shared failed: %v\n%s", err, out)
+	}
+	return soPath
+}
+
 func TestCSharedModuleDlopenE2E(t *testing.T) {
 	cc, err := exec.LookPath("gcc")
 	if err != nil {
@@ -370,24 +437,13 @@ func TestCSharedModuleDlopenE2E(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
-	ext := ".so"
-	if runtime.GOOS == "darwin" {
-		ext = ".dylib"
-	}
-	soPath := filepath.Join(tmp, "libmemtoken_pkcs11"+ext)
-
-	// 1. Build ./example/memmodule as a real C shared library.
+	soPath := buildFileModule(t, tmp)
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	buildCmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", soPath, "./example/memmodule")
-	buildCmd.Dir = repoRoot
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build -buildmode=c-shared failed: %v\n%s", err, out)
-	}
 
-	// 2. Compile the C dlopen harness against our upstream OASIS PKCS#11 v3.20 headers.
+	// Compile the C dlopen harness against our upstream OASIS PKCS#11 v3.20 headers.
 	cSrc := filepath.Join(tmp, "harness.c")
 	if err := os.WriteFile(cSrc, []byte(cHarness), 0o600); err != nil {
 		t.Fatal(err)
@@ -398,16 +454,139 @@ func TestCSharedModuleDlopenE2E(t *testing.T) {
 	if runtime.GOOS == "linux" {
 		ccArgs = append(ccArgs, "-ldl")
 	}
-	ccCmd := exec.Command(cc, ccArgs...)
-	if out, err := ccCmd.CombinedOutput(); err != nil {
+	if out, err := exec.Command(cc, ccArgs...).CombinedOutput(); err != nil {
 		t.Fatalf("compile C harness failed: %v\n%s", err, out)
 	}
 
-	// 3. Execute the C harness against the built PKCS#11 shared library.
-	runCmd := exec.Command(binPath, soPath)
-	out, err := runCmd.CombinedOutput()
+	storeDir := filepath.Join(tmp, "store")
+	env := append(os.Environ(), "PKCS11_FILETOKEN_DIR="+storeDir)
+
+	// Process 1: full Cryptoki v2.40 + v3.2 suite + generate c-generated-ec keypair.
+	run1 := exec.Command(binPath, soPath)
+	run1.Env = env
+	out1, err := run1.CombinedOutput()
 	if err != nil {
-		t.Fatalf("C dlopen harness failed: %v\n%s", err, out)
+		t.Fatalf("C dlopen harness (run 1) failed: %v\n%s", err, out1)
 	}
-	t.Logf("%s", out)
+	t.Logf("run 1: %s", out1)
+
+	if _, err := os.Stat(filepath.Join(storeDir, "token.json")); err != nil {
+		t.Fatalf("expected persisted token.json in %s: %v", storeDir, err)
+	}
+
+	// Process 2: fresh OS process against the same PKCS11_FILETOKEN_DIR verifies persisted key works.
+	run2 := exec.Command(binPath, soPath, "--verify-persisted")
+	run2.Env = env
+	out2, err := run2.CombinedOutput()
+	if err != nil {
+		t.Fatalf("C dlopen harness (run 2 --verify-persisted) failed: %v\n%s", err, out2)
+	}
+	t.Logf("run 2: %s", out2)
 }
+
+func TestPKCS11ToolPersistenceE2E(t *testing.T) {
+	tool, err := exec.LookPath("pkcs11-tool")
+	if err != nil {
+		t.Skip("pkcs11-tool not installed")
+	}
+
+	tmp := t.TempDir()
+	soPath := buildFileModule(t, tmp)
+	storeDir := filepath.Join(tmp, "store")
+	env := append(os.Environ(), "PKCS11_FILETOKEN_DIR="+storeDir)
+
+	runTool := func(args ...string) string {
+		t.Helper()
+		fullArgs := append([]string{"--module", soPath}, args...)
+		cmd := exec.Command(tool, fullArgs...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("pkcs11-tool %v failed: %v\n%s", args, err, out)
+		}
+		if stringsContainsWarning(string(out)) {
+			t.Fatalf("pkcs11-tool %v emitted warning/attribute error:\n%s", args, out)
+		}
+		return string(out)
+	}
+
+	// 1. Seeded objects appear with zero attribute warnings.
+	listOut := runTool("-O")
+	if !stringsContainsAll(listOut, "RSA-2048", "EC-P256", "Ed25519", "X25519", "ML-KEM-768") {
+		t.Fatalf("unexpected pkcs11-tool -O output:\n%s", listOut)
+	}
+
+	// 2. Generate EC P-256 keypair in one pkcs11-tool invocation.
+	runTool("--login", "--pin", "123456", "--keypairgen", "--key-type", "EC:prime256v1", "--id", "42", "--label", "persistent-ec")
+
+	// 3. Separate pkcs11-tool process observes the generated keypair.
+	listAfterGen := runTool("--login", "--pin", "123456", "-O")
+	if !stringsContainsAll(listAfterGen, "persistent-ec") {
+		t.Fatalf("generated key missing in subsequent pkcs11-tool process:\n%s", listAfterGen)
+	}
+
+	// 4. Sign in one process and verify in another using the persisted keypair.
+	inFile := filepath.Join(tmp, "msg.bin")
+	sigFile := filepath.Join(tmp, "msg.sig")
+	if err := os.WriteFile(inFile, []byte("pkcs11-tool persistence message"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTool("--login", "--pin", "123456", "--sign", "--mechanism", "ECDSA-SHA256", "--id", "42", "--input-file", inFile, "--output-file", sigFile)
+	runTool("--verify", "--mechanism", "ECDSA-SHA256", "--id", "42", "--input-file", inFile, "--signature-file", sigFile)
+
+	// 5. Write and read back a CKO_DATA object across processes.
+	dataFile := filepath.Join(tmp, "note.bin")
+	readFile := filepath.Join(tmp, "read.bin")
+	if err := os.WriteFile(dataFile, []byte("saved-data-value"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTool("--login", "--pin", "123456", "--write-object", dataFile, "--type", "data", "--label", "tool-note", "--application-label", "smartcard-go")
+	runTool("--read-object", "--type", "data", "--label", "tool-note", "--output-file", readFile)
+	gotData, err := os.ReadFile(readFile)
+	if err != nil || string(gotData) != "saved-data-value" {
+		t.Fatalf("read back data = %q, err=%v", gotData, err)
+	}
+
+	// 6. Change PIN across processes, delete data object using new PIN, verify deletion persists.
+	runTool("--change-pin", "--login", "--pin", "123456", "--new-pin", "654321")
+	runTool("--login", "--pin", "654321", "--delete-object", "--type", "data", "--label", "tool-note")
+	if afterDel := runTool("-O"); stringsContainsAll(afterDel, "tool-note") {
+		t.Fatalf("deleted object tool-note still listed:\n%s", afterDel)
+	}
+
+	// 7. Re-initialize token + User PIN across processes.
+	runTool("--init-token", "--so-pin", "12345678", "--label", "fresh-filetoken")
+	runTool("--init-pin", "--login", "--so-pin", "12345678", "--pin", "112233")
+	slotsOut := runTool("-T")
+	if !stringsContainsAll(slotsOut, "fresh-filetoken") {
+		t.Fatalf("pkcs11-tool -T missing updated label:\n%s", slotsOut)
+	}
+	runTool("--login", "--pin", "112233", "-O")
+}
+
+func stringsContainsWarning(s string) bool {
+	return stringsContainsAny(s, "warning:", "CKR_ATTRIBUTE_TYPE_INVALID")
+}
+
+func stringsContainsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if !containsFoldExact(s, sub) {
+			return false
+		}
+	}
+	return true
+}
+
+func stringsContainsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if containsFoldExact(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsFoldExact(s, sub string) bool {
+	return len(sub) == 0 || bytes.Contains([]byte(s), []byte(sub))
+}
+

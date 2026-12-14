@@ -8,13 +8,13 @@ endif
 .PHONY: build test test-pure vet clean
 
 build:
-	go build -buildmode=c-shared -o build/libmemtoken_pkcs11.$(LIBEXT) ./example/memmodule
+	go build -buildmode=c-shared -o build/libfiletoken_pkcs11.$(LIBEXT) ./example/filemodule
 
 test:
 	go test -v -count=1 -race ./...
 
 test-pure:
-	CGO_ENABLED=0 go test -v -count=1 . ./memtoken
+	CGO_ENABLED=0 go test -v -count=1 . ./filetoken
 
 vet:
 	go vet ./...

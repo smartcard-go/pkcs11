@@ -13,12 +13,16 @@ import (
 	"testing"
 
 	"github.com/smartcard-go/pkcs11"
-	"github.com/smartcard-go/pkcs11/memtoken"
+	"github.com/smartcard-go/pkcs11/filetoken"
 )
 
 func newTestModule(t *testing.T) (*pkcs11.Module, uint64) {
 	t.Helper()
-	m := pkcs11.NewModule(memtoken.NewProvider())
+	p, err := filetoken.NewProvider(filetoken.WithDir(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	m := pkcs11.NewModule(p)
 	if err := m.Initialize(); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
@@ -54,7 +58,11 @@ func findOne(t *testing.T, m *pkcs11.Module, hSess uint64, tmpl ...pkcs11.Attrib
 }
 
 func TestLifecycleAndDiscovery(t *testing.T) {
-	m := pkcs11.NewModule(memtoken.NewProvider())
+	p, err := filetoken.NewProvider(filetoken.WithDir(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	m := pkcs11.NewModule(p)
 
 	if _, err := m.GetInfo(); !errors.Is(err, pkcs11.ErrCryptokiNotInitialized) {
 		t.Fatalf("GetInfo before Initialize = %v, want ErrCryptokiNotInitialized", err)
@@ -83,7 +91,7 @@ func TestLifecycleAndDiscovery(t *testing.T) {
 		t.Fatalf("GetSlotInfo: %+v, %v", sInfo, err)
 	}
 	tInfo, err := m.GetTokenInfo(slots[0])
-	if err != nil || tInfo.Label != "smartcard-go memtoken" {
+	if err != nil || tInfo.Label != "smartcard-go filetoken" {
 		t.Fatalf("GetTokenInfo: %+v, %v", tInfo, err)
 	}
 
@@ -128,7 +136,7 @@ func TestPINAndObjectVisibility(t *testing.T) {
 	}
 
 	// Correct PIN reveals private keys.
-	if err := m.Login(hSess, pkcs11.UserNormal, []byte(memtoken.DefaultUserPIN)); err != nil {
+	if err := m.Login(hSess, pkcs11.UserNormal, []byte(filetoken.DefaultUserPIN)); err != nil {
 		t.Fatalf("Login: %v", err)
 	}
 	si, err := m.GetSessionInfo(hSess)
@@ -158,7 +166,7 @@ func TestPINAndObjectVisibility(t *testing.T) {
 	}
 
 	// Change user PIN and re-login with new PIN.
-	if err := m.SetPIN(hSess, []byte(memtoken.DefaultUserPIN), []byte("654321")); err != nil {
+	if err := m.SetPIN(hSess, []byte(filetoken.DefaultUserPIN), []byte("654321")); err != nil {
 		t.Fatalf("SetPIN: %v", err)
 	}
 	if err := m.Logout(hSess); err != nil {
@@ -218,7 +226,7 @@ func TestDigestAndTwoPassSizing(t *testing.T) {
 
 func TestRSASignVerifyAndOAEP(t *testing.T) {
 	m, hSess := newTestModule(t)
-	if err := m.Login(hSess, pkcs11.UserNormal, []byte(memtoken.DefaultUserPIN)); err != nil {
+	if err := m.Login(hSess, pkcs11.UserNormal, []byte(filetoken.DefaultUserPIN)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -309,7 +317,7 @@ func TestRSASignVerifyAndOAEP(t *testing.T) {
 
 func TestECDSAAndEdDSA(t *testing.T) {
 	m, hSess := newTestModule(t)
-	if err := m.Login(hSess, pkcs11.UserNormal, []byte(memtoken.DefaultUserPIN)); err != nil {
+	if err := m.Login(hSess, pkcs11.UserNormal, []byte(filetoken.DefaultUserPIN)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -357,7 +365,7 @@ func TestECDSAAndEdDSA(t *testing.T) {
 
 func TestECDHAndMLKEM(t *testing.T) {
 	m, hSess := newTestModule(t)
-	if err := m.Login(hSess, pkcs11.UserNormal, []byte(memtoken.DefaultUserPIN)); err != nil {
+	if err := m.Login(hSess, pkcs11.UserNormal, []byte(filetoken.DefaultUserPIN)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -440,7 +448,7 @@ func TestECDHAndMLKEM(t *testing.T) {
 
 func TestGenerateKeyPairAndObjectLifecycle(t *testing.T) {
 	m, hSess := newTestModule(t)
-	if err := m.Login(hSess, pkcs11.UserNormal, []byte(memtoken.DefaultUserPIN)); err != nil {
+	if err := m.Login(hSess, pkcs11.UserNormal, []byte(filetoken.DefaultUserPIN)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -515,7 +523,7 @@ func TestGenerateKeyPairAndObjectLifecycle(t *testing.T) {
 
 func TestClassDefaultAttributesNoInvalidType(t *testing.T) {
 	m, hSess := newTestModule(t)
-	if err := m.Login(hSess, pkcs11.UserNormal, []byte(memtoken.DefaultUserPIN)); err != nil {
+	if err := m.Login(hSess, pkcs11.UserNormal, []byte(filetoken.DefaultUserPIN)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -642,8 +650,47 @@ type bareToken struct{ pkcs11.BaseToken }
 
 func (t *bareToken) OpenSession(bool) (pkcs11.Session, error) { return pkcs11.BaseSession{}, nil }
 
+type noAttrSetterProvider struct {
+	pkcs11.BaseProvider
+	slot *noAttrSetterSlot
+}
+
+func (p *noAttrSetterProvider) Slots(bool) ([]pkcs11.Slot, error) { return []pkcs11.Slot{p.slot}, nil }
+
+type noAttrSetterSlot struct {
+	pkcs11.BaseSlot
+	tok *noAttrSetterToken
+}
+
+func (s *noAttrSetterSlot) Token() (pkcs11.Token, error) { return s.tok, nil }
+
+type noAttrSetterToken struct {
+	pkcs11.BaseToken
+	objs []pkcs11.Object
+}
+
+func (t *noAttrSetterToken) OpenSession(bool) (pkcs11.Session, error) {
+	return &noAttrSetterSession{tok: t}, nil
+}
+
+type noAttrSetterSession struct {
+	pkcs11.BaseSession
+	tok *noAttrSetterToken
+}
+
+func (s *noAttrSetterSession) Objects() ([]pkcs11.Object, error) { return s.tok.objs, nil }
+
+func (s *noAttrSetterSession) CreateObject(tmpl []pkcs11.Attribute) (pkcs11.Object, error) {
+	obj := pkcs11.NewRawObject(tmpl...)
+	obj.UniqueKey = "ro-fallback"
+	s.tok.objs = append(s.tok.objs, obj)
+	return obj, nil
+}
+
+func (s *noAttrSetterSession) DestroyObject(pkcs11.Object) error { return nil }
+
 func TestSDKDefaultsAndOverrides(t *testing.T) {
-	// 1. Test memtoken live session counts + default read-only token attribute rejection + WaitForSlotEvent default.
+	// 1. Test filetoken live session counts + non-modifiable rejection + WaitForSlotEvent default + SDK AttributeSetter fallback.
 	m, hSess := newTestModule(t)
 	tokInfo, err := m.GetTokenInfo(0)
 	if err != nil || tokInfo.SessionCount != 1 || tokInfo.RWSessionCount != 1 {
@@ -657,13 +704,39 @@ func TestSDKDefaultsAndOverrides(t *testing.T) {
 	}
 	hTokObj, err := m.CreateObject(hSess, []pkcs11.Attribute{
 		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)),
-		pkcs11.AttrString(pkcs11.AttrLabel, "tok-obj"),
+		pkcs11.AttrString(pkcs11.AttrLabel, "tok-obj-ro"),
+		pkcs11.AttrBool(pkcs11.AttrModifiable, false),
 	})
 	if err != nil {
-		t.Fatalf("CreateObject(memtoken): %v", err)
+		t.Fatalf("CreateObject(filetoken): %v", err)
 	}
 	if err := m.SetAttributeValue(hSess, hTokObj, []pkcs11.Attribute{pkcs11.AttrString(pkcs11.AttrLabel, "nope")}); !errors.Is(err, pkcs11.ErrAttributeReadOnly) {
-		t.Fatalf("SetAttributeValue on token object without AttributeSetter = %v, want ErrAttributeReadOnly", err)
+		t.Fatalf("SetAttributeValue on non-modifiable filetoken object = %v, want ErrAttributeReadOnly", err)
+	}
+
+	mNoAS := pkcs11.NewModule(&noAttrSetterProvider{
+		slot: &noAttrSetterSlot{
+			BaseSlot: pkcs11.BaseSlot{SlotID: 0, Flags: pkcs11.SlotTokenPresent},
+			tok:      &noAttrSetterToken{},
+		},
+	})
+	if err := mNoAS.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mNoAS.Finalize() }()
+	sNoAS, err := mNoAS.OpenSession(0, pkcs11.SessionSerialSession|pkcs11.SessionRWSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hNoASObj, err := mNoAS.CreateObject(sNoAS, []pkcs11.Attribute{
+		pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassData)),
+		pkcs11.AttrString(pkcs11.AttrLabel, "no-setter"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mNoAS.SetAttributeValue(sNoAS, hNoASObj, []pkcs11.Attribute{pkcs11.AttrString(pkcs11.AttrLabel, "nope")}); !errors.Is(err, pkcs11.ErrAttributeReadOnly) {
+		t.Fatalf("SetAttributeValue without AttributeSetter = %v, want ErrAttributeReadOnly", err)
 	}
 
 	// 2. Test pure Base* provider with zero overrides: default CreateObject -> GetObjectSize -> SetAttributeValue -> CopyObject.
@@ -848,7 +921,7 @@ func TestMLDSAVerifyAndHexUniqueID(t *testing.T) {
 		t.Fatalf("pub and priv UniqueID collided: %q", pubUIDRes[0].Value)
 	}
 
-	// Verify certificate object UniqueID in memtoken uses "cert:<hex>:" too.
+	// Verify certificate object UniqueID in filetoken uses "cert:<hex>:" too.
 	mMem, hMemSess := newTestModule(t)
 	hCert := findOne(t, mMem, hMemSess, pkcs11.AttrUlong(pkcs11.AttrClass, uint64(pkcs11.ClassCertificate)), pkcs11.AttrString(pkcs11.AttrLabel, "RSA-2048"))
 	certUIDRes, err := mMem.GetAttributeValue(hMemSess, hCert, []pkcs11.AttributeType{pkcs11.AttrUniqueID})

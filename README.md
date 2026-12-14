@@ -12,8 +12,8 @@ Build custom **PKCS#11 v3.2** (with full v3.0 and v2.40 compatibility) Cryptoki 
 - **`github.com/smartcard-go/pkcs11/cabi`** *(cgo bridge)*:
   - Compiles against the vendored upstream OASIS PKCS#11 v3.20 headers (`cabi/include/pkcs11*.h`).
   - Exports all `C_*` Cryptoki symbols, `C_GetFunctionList` (v2.40), `C_GetInterfaceList`, and `C_GetInterface` (v3.2, v3.0, v2.40).
-- **`github.com/smartcard-go/pkcs11/memtoken`** *(pure Go reference backend)*:
-  - Complete in-memory `Provider` pre-seeded with RSA-2048 (+ self-signed X.509 certificate), ECDSA P-256, Ed25519, X25519, and ML-KEM-768 keys.
+- **`github.com/smartcard-go/pkcs11/filetoken`** *(pure Go filesystem-backed reference backend)*:
+  - Complete persistent `Provider` storing salted PBKDF2-SHA256 PIN hashes, keys, X.509 certificates, and data objects on disk (`PKCS11_FILETOKEN_DIR`, defaulting to `$XDG_CONFIG_HOME/smartcard-go/filetoken`), pre-seeded with RSA-2048 (+ self-signed X.509 certificate), ECDSA P-256, Ed25519, X25519, and ML-KEM-768 keys.
 
 ## Quick Start: Build a Loadable PKCS#11 Module
 
@@ -23,13 +23,19 @@ Implement `pkcs11.Provider` in pure Go, register it in `init()`, blank-import `c
 package main
 
 import (
+	"log"
+
 	"github.com/smartcard-go/pkcs11"
 	_ "github.com/smartcard-go/pkcs11/cabi"
-	"github.com/smartcard-go/pkcs11/memtoken"
+	"github.com/smartcard-go/pkcs11/filetoken"
 )
 
 func init() {
-	pkcs11.Register(memtoken.NewProvider())
+	p, err := filetoken.NewProvider()
+	if err != nil {
+		log.Fatal(err)
+	}
+	pkcs11.Register(p)
 }
 
 func main() {}
@@ -39,16 +45,16 @@ Build the C shared library:
 
 ```sh
 # Linux
-go build -buildmode=c-shared -o libmemtoken_pkcs11.so ./example/memmodule
+go build -buildmode=c-shared -o libfiletoken_pkcs11.so ./example/filemodule
 
 # macOS
-go build -buildmode=c-shared -o libmemtoken_pkcs11.dylib ./example/memmodule
+go build -buildmode=c-shared -o libfiletoken_pkcs11.dylib ./example/filemodule
 
 # Windows (with MinGW-w64 / GCC)
-go build -buildmode=c-shared -o memtoken_pkcs11.dll ./example/memmodule
+go build -buildmode=c-shared -o filetoken_pkcs11.dll ./example/filemodule
 ```
 
-You can load the resulting library directly from OpenSSL (`pkcs11-provider`), `pkcs11-tool`, OpenSSH (`ssh-keygen -D`), NSS (`modutil`), or any C/C++/Rust/Python Cryptoki client.
+You can load the resulting library directly from OpenSSL (`pkcs11-provider`), `pkcs11-tool`, OpenSSH (`ssh-keygen -D`), NSS (`modutil`), or any C/C++/Rust/Python Cryptoki client. Set `PKCS11_FILETOKEN_DIR=/path/to/store` to isolate or share token storage across processes.
 
 ## Writing a Custom Backend
 
@@ -78,7 +84,7 @@ For post-quantum keys (PKCS#11 v3.2):
 go test -v -race ./...
 
 # Verify pure-Go packages compile with CGO_ENABLED=0 across platforms:
-CGO_ENABLED=0 go test . ./memtoken
+CGO_ENABLED=0 go test . ./filetoken
 ```
 
 ## License
